@@ -104,12 +104,46 @@ class APIClient
     }
 
     /**
+     * The HMAC key of every webhook from SEO WRITING: 32 hex characters (the server checks the length).
+     * md5(time() . wp_rand()) could be guessed from the connection time. Best source available:
+     * random_bytes() (PHP 7+, also the random_compat polyfill of WordPress) -> openssl, only a strong result ->
+     * wp_rand() per character (random_int() when there is one). Not wp_generate_password(): its filter
+     * "random_password" may change the length.
+     * @return string
+     */
+    public static function generateSecret()
+    {
+        if (function_exists('random_bytes')) {
+            try {
+                return bin2hex(random_bytes(16));
+            } catch (\Exception $e) {
+                // no source of randomness: the next one
+            }
+        }
+
+        if (function_exists('openssl_random_pseudo_bytes')) {
+            $strong = false;
+            // false on old PHP versions -> ''
+            $bytes = (string) openssl_random_pseudo_bytes(16, $strong);
+            if ((strlen($bytes) === 16) && $strong) {
+                return bin2hex($bytes);
+            }
+        }
+
+        $secret = '';
+        for ($i = 0; $i < 32; $i++) {
+            $secret .= dechex(wp_rand(0, 15));
+        }
+        return $secret;
+    }
+
+    /**
      * @param \WP_User $wpUser
      * @return array<string, mixed>
      */
     public function connect($wpUser)
     {
-        $secret = md5(time() . wp_rand());
+        $secret = self::generateSecret();
 
         $_data = [
             'name' => $wpUser['user_email'],
