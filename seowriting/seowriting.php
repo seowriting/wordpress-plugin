@@ -8,7 +8,7 @@
  * @wordpress-plugin
  * Plugin Name:       SEOWriting
  * Description:       SEOWriting - AI Writing Tool Plugin For Text Generation
- * Version:           1.15.2
+ * Version:           1.16.0
  * Author:            SEOWriting
  * Author URI:        https://seowriting.ai/?utm_source=wp_plugin
  * License:           GPL-2.0 or later
@@ -27,7 +27,7 @@ if (!class_exists('SEOWriting')) {
     {
         public $plugin_slug;
         public $plugin_path;
-        public $version = '1.15.2';
+        public $version = '1.16.0';
         /**
          * @var \SEOWriting\APIClient|null
          */
@@ -538,6 +538,8 @@ if (!class_exists('SEOWriting')) {
                             'result' => 1,
                             'post' => $this->getPost(isset($post['post_id']) ? sanitize_text_field($post['post_id']) : '')
                         ];
+                    } elseif ($action === 'get_changes') {
+                        $rs = $this->getChanges($post);
                     } elseif ($action === 'get_post_slug') {
                         $rs = [
                             'result' => 1,
@@ -1724,6 +1726,249 @@ if (!class_exists('SEOWriting')) {
             wp_reset_postdata();
 
             return $result;
+        }
+
+        /**
+         * A scalar request field as a trimmed string ('' when it is absent or not a scalar)
+         * @param array<mixed> $data
+         * @param string $key
+         * @return string
+         */
+        private function changesParam($data, $key)
+        {
+            return (isset($data[$key]) && is_scalar($data[$key])) ? trim((string)$data[$key]) : '';
+        }
+
+        /**
+         * Read-only list of the posts of the site for SEO WRITING, by ID ascending ("after_id" continues):
+         * everything published (an empty "since"), what changed since a moment ("since", GMT) or given posts ("ids").
+         * Nothing is written to the site and the_content filters are not run: "content" is post_content as stored.
+         * Published posts come in full ("fields" = full) or as a short record ("fields" = list); a post with a password
+         * comes without the content. Drafts, pending, private, scheduled and trashed posts come only with "since" or
+         * "ids", always as a short record: no title, url or content.
+         * @param array<mixed> $data
+         * @return array<string, mixed>
+         */
+        private function getChanges($data)
+        {
+            global $wpdb;
+
+            $fields = $this->changesParam($data, 'fields');
+            if ($fields === '') {
+                $fields = 'full';
+            }
+            if (($fields !== 'full') && ($fields !== 'list')) {
+                return ['result' => 0, 'error' => 'bad_fields'];
+            }
+            $full = ($fields === 'full');
+
+            $since = $this->changesParam($data, 'since');
+            if (($since !== '') && !preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $since)) {
+                return ['result' => 0, 'error' => 'bad_since'];
+            }
+
+            $ids = [];
+            $idsParam = $this->changesParam($data, 'ids');
+            if ($idsParam !== '') {
+                foreach (explode(',', $idsParam) as $v) {
+                    $v = trim($v);
+                    if ($v === '') {
+                        continue;
+                    }
+                    if (!preg_match('/^[1-9]\d{0,17}$/', $v)) {
+                        return ['result' => 0, 'error' => 'bad_ids'];
+                    }
+                    $ids[(int)$v] = (int)$v;
+                }
+                if ((count($ids) === 0) || (count($ids) > 50)) {
+                    return ['result' => 0, 'error' => 'bad_ids'];
+                }
+            }
+
+            $afterId = max(0, (int)$this->changesParam($data, 'after_id'));
+            $limit = (int)$this->changesParam($data, 'limit');
+            if ($limit < 1) {
+                $limit = (count($ids) > 0) ? count($ids) : ($full ? 20 : 500);
+            }
+            $limit = min($limit, $full ? 50 : 2000);
+            $maxBytes = (int)$this->changesParam($data, 'max_bytes');
+            if ($maxBytes < 1) {
+                $maxBytes = 2000000;
+            }
+            $maxBytes = max(100000, min($maxBytes, 5000000));
+
+            $now = gmdate('Y-m-d H:i:s');
+            $ret = [
+                'result' => 1,
+                'posts' => [],
+                'total' => 0,
+                'has_more' => 0,
+                'last_id' => $afterId,
+                'now_gmt' => $now,
+                'locale' => get_locale(),
+            ];
+
+            $types = [];
+            $allowedTypes = $this->getPostTypes();
+            $typesParam = $this->changesParam($data, 'types');
+            foreach (explode(',', ($typesParam === '') ? 'post,page' : $typesParam) as $v) {
+                $v = trim($v);
+                if (($v !== '') && in_array($v, $allowedTypes, true)) {
+                    $types[$v] = $v;
+                }
+            }
+            if (count($types) === 0) {
+                return $ret;
+            }
+
+            // a post that is not public is reported only as "it is not public any more": with a date or by its ID
+            $statuses = ['publish'];
+            if (($since !== '') || (count($ids) > 0)) {
+                $statuses = ['publish', 'future', 'draft', 'pending', 'private', 'trash'];
+            }
+
+            $where = 'post_type IN (' . implode(',', array_fill(0, count($types), '%s')) . ')'
+                . ' AND post_status IN (' . implode(',', array_fill(0, count($statuses), '%s')) . ')';
+            $args = array_merge(array_values($types), $statuses);
+            if (count($ids) > 0) {
+                $where .= ' AND ID IN (' . implode(',', array_fill(0, count($ids), '%d')) . ')';
+                $args = array_merge($args, array_values($ids));
+            } elseif ($since !== '') {
+                // a scheduled post is published without a new post_modified_gmt: its post_date_gmt is the change
+                $where .= ' AND IF(post_date_gmt > post_modified_gmt, post_date_gmt, post_modified_gmt) >= %s';
+                $args[] = $since;
+            }
+
+            $countSql = $wpdb->prepare("SELECT COUNT(*) FROM {$wpdb->posts} WHERE {$where}", $args);
+            $listSql = $wpdb->prepare(
+                "SELECT ID, post_type, post_status, (post_password <> '') AS has_password, post_date_gmt, post_modified_gmt"
+                . " FROM {$wpdb->posts} WHERE {$where} AND ID > %d ORDER BY ID ASC LIMIT %d",
+                array_merge($args, [$afterId, $limit + 1])
+            );
+            if (!is_string($countSql) || !is_string($listSql)) {
+                return ['result' => 0, 'error' => 'query_failed'];
+            }
+            $total = $wpdb->get_var($countSql);
+            $ret['total'] = is_numeric($total) ? (int)$total : 0;
+            $rows = $wpdb->get_results($listSql, ARRAY_A);
+            if (!is_array($rows)) {
+                return ['result' => 0, 'error' => 'query_failed'];
+            }
+
+            $hasMore = (count($rows) > $limit);
+            if ($hasMore) {
+                $rows = array_slice($rows, 0, $limit);
+            }
+
+            if ($full) {
+                // one query for the editor marks of the whole portion
+                $publicIds = [];
+                foreach ($rows as $row) {
+                    if (is_array($row) && ($this->changesParam($row, 'post_status') === 'publish')) {
+                        $publicIds[] = (int)$this->changesParam($row, 'ID');
+                    }
+                }
+                if (count($publicIds) > 0) {
+                    update_postmeta_cache($publicIds);
+                }
+            }
+
+            $posts = [];
+            $lastId = $afterId;
+            $used = 0;
+            foreach ($rows as $row) {
+                if (!is_array($row)) {
+                    continue;
+                }
+                $id = (int)$this->changesParam($row, 'ID');
+                if ($id < 1) {
+                    continue;
+                }
+                $status = $this->changesParam($row, 'post_status');
+                $hasPassword = ($this->changesParam($row, 'has_password') === '1');
+                $dateGmt = $this->changesParam($row, 'post_date_gmt');
+                $modifiedGmt = $this->changesParam($row, 'post_modified_gmt');
+                $item = [
+                    'id' => $id,
+                    'type' => $this->changesParam($row, 'post_type'),
+                    'status' => $status,
+                    'visibility' => ($status === 'private') ? 'private' : ($hasPassword ? 'password' : 'public'),
+                    'modified_gmt' => $modifiedGmt,
+                    'changed_gmt' => (strcmp($dateGmt, $modifiedGmt) > 0) ? $dateGmt : $modifiedGmt,
+                ];
+
+                if ($full && ($status === 'publish')) {
+                    $p = get_post($id);
+                    if (!($p instanceof WP_Post)) {
+                        // deleted between the two queries
+                        $lastId = $id;
+                        continue;
+                    }
+                    $bytes = strlen($p->post_content);
+                    $withContent = (!$hasPassword && ($bytes <= $maxBytes));
+                    if ($withContent && ($used > 0) && (($used + $bytes) > $maxBytes)) {
+                        // the portion is full: this post starts the next one
+                        $hasMore = true;
+                        break;
+                    }
+                    $url = get_permalink($p);
+                    $item['url'] = is_string($url) ? $url : '';
+                    $item['title'] = $p->post_title;
+                    $item['date_gmt'] = $dateGmt;
+                    $item['editor'] = $this->postEditor($p);
+                    $item['content_bytes'] = $bytes;
+                    if ($withContent) {
+                        $item['content'] = $p->post_content;
+                        $used += $bytes;
+                    } else {
+                        $item['skipped'] = $hasPassword ? 'password' : 'too_large';
+                    }
+                }
+
+                $posts[] = $item;
+                $lastId = $id;
+            }
+
+            $ret['posts'] = $posts;
+            $ret['has_more'] = $hasMore ? 1 : 0;
+            $ret['last_id'] = $lastId;
+
+            return $ret;
+        }
+
+        /**
+         * What the post is made with: a page builder (by its own mark of the post), the block editor or the classic one.
+         * The marks: Elementor "_elementor_edit_mode" (as in updatePost()), Beaver Builder "_fl_builder_enabled",
+         * SiteOrigin "panels_data", Brizy "brizy_enabled"; Divi and WPBakery keep their shortcodes in post_content.
+         * @param WP_Post $post
+         * @return string
+         */
+        private function postEditor($post)
+        {
+            $id = (int)$post->ID;
+            if (get_post_meta($id, '_elementor_edit_mode', true) === 'builder') {
+                return 'elementor';
+            }
+            if (!empty(get_post_meta($id, '_fl_builder_enabled', true))) {
+                return 'beaver';
+            }
+            if (!empty(get_post_meta($id, 'brizy_enabled', true))) {
+                return 'brizy';
+            }
+            if (!empty(get_post_meta($id, 'panels_data', true))) {
+                return 'siteorigin';
+            }
+            $content = $post->post_content;
+            if ((strpos($content, '[et_pb_section') !== false) || (strpos($content, '<!-- wp:divi/') !== false)) {
+                return 'divi';
+            }
+            if (strpos($content, '[vc_row') !== false) {
+                return 'wpbakery';
+            }
+            if (strpos($content, '<!-- wp:') !== false) {
+                return 'blocks';
+            }
+            return 'classic';
         }
 
         /**

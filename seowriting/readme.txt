@@ -4,7 +4,7 @@ Tags: seo writing, AI tool, AI writing, generation text
 Tested up to: 7.2
 Requires at least: 4.9
 Requires PHP: 7.1
-Stable tag: 1.15.2
+Stable tag: 1.16.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -119,7 +119,11 @@ Article generation and semantic indexing for internal linking take place in the 
 
 == Changelog ==
 
-= 1.15.2 (2026/11/26) =
+= 1.16.0 (2026/11/26) =
+
+Feature:
+
+* SEO WRITING can read which posts and pages of the site were changed since its last visit (read-only: nothing is changed on your site)
 
 Security:
 
