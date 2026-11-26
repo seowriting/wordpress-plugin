@@ -1,10 +1,10 @@
 === SEO WRITING – AI Writer for SEO & AI Search ===
 Contributors: SEOWriting
 Tags: seo writing, AI tool, AI writing, generation text
-Tested up to: 7.1.1
+Tested up to: 7.2
 Requires at least: 4.9
 Requires PHP: 7.1
-Stable tag: 1.15.1
+Stable tag: 1.15.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -118,6 +118,19 @@ This plugin connects to the SEO WRITING service at https://seowriting.ai/api/v1/
 Article generation and semantic indexing for internal linking take place in the SEO WRITING service. Site article content is processed there to find related pages. Please review the service's [Terms of Service](https://seowriting.ai/terms-of-service) and [Privacy Policy](https://seowriting.ai/privacy-policy).
 
 == Changelog ==
+
+= 1.15.2 (2026/11/26) =
+
+Security:
+
+* The secret that signs the requests from SEO WRITING is made from a secure random source when the site is connected
+
+Fix:
+
+* The "Settings updated successfully" message of the plugin settings was shown as HTML code
+* The settings page script is ready for jQuery 4 (no deprecated jQuery calls)
+
+Tested with WordPress 7.2 and PHP 8.6.
 
 = 1.15.1 (2026/11/19) =
 

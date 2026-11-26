@@ -106,7 +106,8 @@ class SettingsForm
         if (isset($_GET['seved'])) {
             $notice = $this->getMessageBox(false, __('Settings updated successfully', 'seowriting'));
         }
-        return esc_html($notice);
+        // getMessageBox() escapes the text itself: esc_html() here showed its tags as text
+        return wp_kses_post($notice);
     }
 
     public function render_page()

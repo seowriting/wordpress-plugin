@@ -7,7 +7,7 @@
         tabs.on( 'click', function ( _event ) {
             seowriting_display_tab($( this ).data('seowriting-tab'));
             document.cookie = 'seowriting_tab=' + $( this ).data('seowriting-tab');
-            $(this).blur();
+            $(this).trigger('blur');
         } );
         var tab = seowriting_tab_cookie(tabs);
         if ( tab.length < 1 ) {
@@ -22,7 +22,7 @@
             'ms'
         );
         var name = document.cookie.replace( re, "$1" );
-        return $elems.filter( '[data-seowriting-tab="' + name + '"]:first' );
+        return $elems.filter( '[data-seowriting-tab="' + name + '"]' ).first();
     }
 
     function seowriting_display_tab(name) {
@@ -111,7 +111,7 @@
 
     $(document).ready(function () {
         if($(conection_button).length){
-            $(conection_button).click(connectOrDisconnect);
+            $(conection_button).on('click', connectOrDisconnect);
         }
         if ($('.seowriting_msg').length) {
             hideMsgWithDelay();
