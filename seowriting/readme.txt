@@ -123,7 +123,7 @@ Article generation and semantic indexing for internal linking take place in the 
 
 Feature:
 
-* SEO WRITING can read which posts and pages of the site were changed since its last visit (read-only: nothing is changed on your site)
+* SEO WRITING can read which posts, pages and products of the site were changed since its last visit, with their categories and tags and, for WooCommerce products, the price and attributes shown to visitors (read-only: nothing is changed on your site)
 
 Security:
 
