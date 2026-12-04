@@ -129,13 +129,13 @@ Today you decide for each article: publish it, schedule it or keep it as a draft
 
 1. In your WordPress admin open **Plugins → Add New Plugin**.
 2. Search for **SEO WRITING**, then click **Install Now** and **Activate**.
-3. Open **Settings → SEOWriting** and click **Connect**.
+3. Open **Settings → SEO WRITING** and click **Connect**.
 
 **From a ZIP file**
 
 1. Download `seowriting.<version>.zip` from the [latest release](https://github.com/seowriting/wordpress-plugin/releases/latest).
 2. In your WordPress admin open **Plugins → Add New Plugin → Upload Plugin** and choose the file.
-3. Activate the plugin, open **Settings → SEOWriting** and click **Connect**.
+3. Activate the plugin, open **Settings → SEO WRITING** and click **Connect**.
 
 An SEO WRITING account is required. Free and paid plans have different limits and features.
 

@@ -7,7 +7,7 @@
  *
  * @wordpress-plugin
  * Plugin Name:       SEO WRITING
- * Description:       Publish articles, images and SEO metadata from SEO WRITING to your WordPress site.
+ * Description:       Create articles for SEO and AI Search, add internal links with semantic search, and auto-publish or schedule posts on WordPress.
  * Version:           1.16.0
  * Author:            SEO WRITING
  * Author URI:        https://seowriting.ai/?utm_source=wp_plugin
