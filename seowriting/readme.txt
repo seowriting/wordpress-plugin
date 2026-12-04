@@ -119,10 +119,11 @@ Article generation and semantic indexing for internal linking take place in the 
 
 == Changelog ==
 
-= 1.16.0 (2026/11/26) =
+= 1.16.0 (2026/12/04) =
 
 Feature:
 
+* The plugin name and texts in WordPress now say "SEO WRITING"
 * SEO WRITING can read which posts, pages and products of the site were changed since its last visit, with their categories and tags and, for WooCommerce products, the price and attributes shown to visitors (read-only: nothing is changed on your site)
 
 Security:

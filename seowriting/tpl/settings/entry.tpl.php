@@ -11,7 +11,7 @@ $seowritingMenuList = array(
 <div class="wrap">
     <h1 class="seowriting-h1">
         <?php
-        echo esc_html__('SEOWriting', 'seowriting');
+        echo esc_html__('SEO WRITING', 'seowriting');
         ?>
     </h1>
     <span class="seowriting-desc">

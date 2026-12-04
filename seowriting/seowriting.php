@@ -6,10 +6,10 @@
  * @package           SEOWriting
  *
  * @wordpress-plugin
- * Plugin Name:       SEOWriting
- * Description:       SEOWriting - AI Writing Tool Plugin For Text Generation
+ * Plugin Name:       SEO WRITING
+ * Description:       Publish articles, images and SEO metadata from SEO WRITING to your WordPress site.
  * Version:           1.16.0
- * Author:            SEOWriting
+ * Author:            SEO WRITING
  * Author URI:        https://seowriting.ai/?utm_source=wp_plugin
  * License:           GPL-2.0 or later
  * License URI:       http://www.gnu.org/licenses/gpl-2.0.txt
