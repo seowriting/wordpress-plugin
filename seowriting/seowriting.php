@@ -6,10 +6,10 @@
  * @package           SEOWriting
  *
  * @wordpress-plugin
- * Plugin Name:       SEOWriting
- * Description:       SEOWriting - AI Writing Tool Plugin For Text Generation
- * Version:           1.15.1
- * Author:            SEOWriting
+ * Plugin Name:       SEO WRITING
+ * Description:       Publish articles, images and SEO metadata from SEO WRITING to your WordPress site.
+ * Version:           1.16.0
+ * Author:            SEO WRITING
  * Author URI:        https://seowriting.ai/?utm_source=wp_plugin
  * License:           GPL-2.0 or later
  * License URI:       http://www.gnu.org/licenses/gpl-2.0.txt
@@ -27,7 +27,7 @@ if (!class_exists('SEOWriting')) {
     {
         public $plugin_slug;
         public $plugin_path;
-        public $version = '1.15.1';
+        public $version = '1.16.0';
         /**
          * @var \SEOWriting\APIClient|null
          */
@@ -538,6 +538,8 @@ if (!class_exists('SEOWriting')) {
                             'result' => 1,
                             'post' => $this->getPost(isset($post['post_id']) ? sanitize_text_field($post['post_id']) : '')
                         ];
+                    } elseif ($action === 'get_changes') {
+                        $rs = $this->getChanges($post);
                     } elseif ($action === 'get_post_slug') {
                         $rs = [
                             'result' => 1,
@@ -1724,6 +1726,556 @@ if (!class_exists('SEOWriting')) {
             wp_reset_postdata();
 
             return $result;
+        }
+
+        /**
+         * A scalar request field as a trimmed string ('' when it is absent or not a scalar)
+         * @param array<mixed> $data
+         * @param string $key
+         * @return string
+         */
+        private function changesParam($data, $key)
+        {
+            return (isset($data[$key]) && is_scalar($data[$key])) ? trim((string)$data[$key]) : '';
+        }
+
+        /**
+         * Read-only list of the posts of the site for SEO WRITING, by ID ascending ("after_id" continues):
+         * everything published (an empty "since"), what changed since a moment ("since", GMT) or given posts ("ids").
+         * Nothing is written to the site and the_content filters are not run: "content" is post_content as stored.
+         * Published posts come in full ("fields" = full) or as a short record ("fields" = list); a post with a password
+         * comes without the content. Drafts, pending, private, scheduled and trashed posts come only with "since" or
+         * "ids", always as a short record: no title, url or content.
+         * A full record without a password also has the data of the post as a visitor sees it: "excerpt", "image",
+         * "terms" and, for a WooCommerce product, "product" (postProduct()). "types" = all reads every public
+         * content type of the site (changesAllTypes()); the answer names the types that were read ("types") and the
+         * labels of the taxonomies met in the portion ("taxonomies").
+         * @param array<mixed> $data
+         * @return array<string, mixed>
+         */
+        private function getChanges($data)
+        {
+            global $wpdb;
+
+            $fields = $this->changesParam($data, 'fields');
+            if ($fields === '') {
+                $fields = 'full';
+            }
+            if (($fields !== 'full') && ($fields !== 'list')) {
+                return ['result' => 0, 'error' => 'bad_fields'];
+            }
+            $full = ($fields === 'full');
+
+            $since = $this->changesParam($data, 'since');
+            if (($since !== '') && !preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $since)) {
+                return ['result' => 0, 'error' => 'bad_since'];
+            }
+
+            $ids = [];
+            $idsParam = $this->changesParam($data, 'ids');
+            if ($idsParam !== '') {
+                foreach (explode(',', $idsParam) as $v) {
+                    $v = trim($v);
+                    if ($v === '') {
+                        continue;
+                    }
+                    if (!preg_match('/^[1-9]\d{0,17}$/', $v)) {
+                        return ['result' => 0, 'error' => 'bad_ids'];
+                    }
+                    $ids[(int)$v] = (int)$v;
+                }
+                if ((count($ids) === 0) || (count($ids) > 50)) {
+                    return ['result' => 0, 'error' => 'bad_ids'];
+                }
+            }
+
+            $afterId = max(0, (int)$this->changesParam($data, 'after_id'));
+            $limit = (int)$this->changesParam($data, 'limit');
+            if ($limit < 1) {
+                $limit = (count($ids) > 0) ? count($ids) : ($full ? 20 : 500);
+            }
+            $limit = min($limit, $full ? 50 : 2000);
+            $maxBytes = (int)$this->changesParam($data, 'max_bytes');
+            if ($maxBytes < 1) {
+                $maxBytes = 2000000;
+            }
+            $maxBytes = max(100000, min($maxBytes, 5000000));
+
+            $now = gmdate('Y-m-d H:i:s');
+            $ret = [
+                'result' => 1,
+                'posts' => [],
+                'total' => 0,
+                'has_more' => 0,
+                'last_id' => $afterId,
+                'now_gmt' => $now,
+                'locale' => get_locale(),
+                'types' => [],
+            ];
+            if ($full) {
+                // an object in JSON also when it is empty
+                $ret['taxonomies'] = new \stdClass();
+            }
+
+            $types = [];
+            $typesParam = $this->changesParam($data, 'types');
+            if ($typesParam === 'all') {
+                foreach ($this->changesAllTypes() as $v) {
+                    $types[$v] = $v;
+                }
+            } else {
+                $allowedTypes = $this->getPostTypes();
+                foreach (explode(',', ($typesParam === '') ? 'post,page' : $typesParam) as $v) {
+                    $v = trim($v);
+                    if (($v !== '') && in_array($v, $allowedTypes, true)) {
+                        $types[$v] = $v;
+                    }
+                }
+            }
+            $ret['types'] = array_values($types);
+            if (count($types) === 0) {
+                return $ret;
+            }
+
+            // a post that is not public is reported only as "it is not public any more": with a date or by its ID
+            $statuses = ['publish'];
+            if (($since !== '') || (count($ids) > 0)) {
+                $statuses = ['publish', 'future', 'draft', 'pending', 'private', 'trash'];
+            }
+
+            $withVariations = isset($types['product']);
+            $where = 'post_type IN (' . implode(',', array_fill(0, count($types), '%s')) . ')'
+                . ' AND post_status IN (' . implode(',', array_fill(0, count($statuses), '%s')) . ')';
+            $args = array_merge(array_values($types), $statuses);
+            if (count($ids) > 0) {
+                $where .= ' AND ID IN (' . implode(',', array_fill(0, count($ids), '%d')) . ')';
+                $args = array_merge($args, array_values($ids));
+            } elseif ($since !== '') {
+                // a scheduled post is published without a new post_modified_gmt: its post_date_gmt is the change
+                $changed = 'IF(post_date_gmt > post_modified_gmt, post_date_gmt, post_modified_gmt) >= %s';
+                if ($withVariations) {
+                    // WooCommerce saves the price of a variation in the variation: its product keeps the old date
+                    $where .= " AND ({$changed} OR (post_type = 'product' AND ID IN (SELECT v.post_parent FROM {$wpdb->posts} v"
+                        . " WHERE v.post_type = 'product_variation' AND v.post_modified_gmt >= %s)))";
+                    $args[] = $since;
+                    $args[] = $since;
+                } else {
+                    $where .= " AND {$changed}";
+                    $args[] = $since;
+                }
+            }
+
+            $countSql = $wpdb->prepare("SELECT COUNT(*) FROM {$wpdb->posts} WHERE {$where}", $args);
+            $listSql = $wpdb->prepare(
+                "SELECT ID, post_type, post_status, (post_password <> '') AS has_password, post_date_gmt, post_modified_gmt"
+                . ($withVariations ? ", IF(post_type = 'product', (SELECT MAX(v.post_modified_gmt) FROM {$wpdb->posts} v"
+                    . " WHERE v.post_parent = {$wpdb->posts}.ID AND v.post_type = 'product_variation'), NULL) AS variation_modified_gmt" : '')
+                . " FROM {$wpdb->posts} WHERE {$where} AND ID > %d ORDER BY ID ASC LIMIT %d",
+                array_merge($args, [$afterId, $limit + 1])
+            );
+            if (!is_string($countSql) || !is_string($listSql)) {
+                return ['result' => 0, 'error' => 'query_failed'];
+            }
+            $total = $wpdb->get_var($countSql);
+            $ret['total'] = is_numeric($total) ? (int)$total : 0;
+            $rows = $wpdb->get_results($listSql, ARRAY_A);
+            if (!is_array($rows)) {
+                return ['result' => 0, 'error' => 'query_failed'];
+            }
+
+            $hasMore = (count($rows) > $limit);
+            if ($hasMore) {
+                $rows = array_slice($rows, 0, $limit);
+            }
+
+            if ($full) {
+                // one query for the editor marks of the whole portion
+                $publicIds = [];
+                foreach ($rows as $row) {
+                    if (is_array($row) && ($this->changesParam($row, 'post_status') === 'publish')) {
+                        $publicIds[] = (int)$this->changesParam($row, 'ID');
+                    }
+                }
+                if (count($publicIds) > 0) {
+                    update_postmeta_cache($publicIds);
+                    // and one query for the terms of the portion
+                    update_object_term_cache($publicIds, array_values($types));
+                }
+            }
+
+            $posts = [];
+            $taxonomyLabels = [];
+            $lastId = $afterId;
+            $used = 0;
+            foreach ($rows as $row) {
+                if (!is_array($row)) {
+                    continue;
+                }
+                $id = (int)$this->changesParam($row, 'ID');
+                if ($id < 1) {
+                    continue;
+                }
+                $status = $this->changesParam($row, 'post_status');
+                $hasPassword = ($this->changesParam($row, 'has_password') === '1');
+                $dateGmt = $this->changesParam($row, 'post_date_gmt');
+                $modifiedGmt = $this->changesParam($row, 'post_modified_gmt');
+                $changedGmt = (strcmp($dateGmt, $modifiedGmt) > 0) ? $dateGmt : $modifiedGmt;
+                $variationGmt = $this->changesParam($row, 'variation_modified_gmt');
+                if (strcmp($variationGmt, $changedGmt) > 0) {
+                    $changedGmt = $variationGmt;
+                }
+                $item = [
+                    'id' => $id,
+                    'type' => $this->changesParam($row, 'post_type'),
+                    'status' => $status,
+                    'visibility' => ($status === 'private') ? 'private' : ($hasPassword ? 'password' : 'public'),
+                    'modified_gmt' => $modifiedGmt,
+                    'changed_gmt' => $changedGmt,
+                ];
+
+                if ($full && ($status === 'publish')) {
+                    $p = get_post($id);
+                    if (!($p instanceof WP_Post)) {
+                        // deleted between the two queries
+                        $lastId = $id;
+                        continue;
+                    }
+                    $bytes = strlen($p->post_content);
+                    $withContent = (!$hasPassword && ($bytes <= $maxBytes));
+                    if ($withContent && ($used > 0) && (($used + $bytes) > $maxBytes)) {
+                        // the portion is full: this post starts the next one
+                        $hasMore = true;
+                        break;
+                    }
+                    $url = get_permalink($p);
+                    $item['url'] = is_string($url) ? $url : '';
+                    $item['title'] = $p->post_title;
+                    $item['date_gmt'] = $dateGmt;
+                    $item['editor'] = $this->postEditor($p);
+                    $item['content_bytes'] = $bytes;
+                    if (!$hasPassword) {
+                        $item['excerpt'] = $p->post_excerpt;
+                        $item['image'] = $this->postImage($p);
+                        $item['terms'] = $this->postTerms($p, $taxonomyLabels);
+                        $product = $this->postProduct($p);
+                        if ($product !== null) {
+                            $item['product'] = $product;
+                        }
+                    }
+                    if ($withContent) {
+                        $item['content'] = $p->post_content;
+                        $used += $bytes;
+                    } else {
+                        $item['skipped'] = $hasPassword ? 'password' : 'too_large';
+                    }
+                }
+
+                $posts[] = $item;
+                $lastId = $id;
+            }
+
+            $ret['posts'] = $posts;
+            $ret['has_more'] = $hasMore ? 1 : 0;
+            $ret['last_id'] = $lastId;
+            if ($full && (count($taxonomyLabels) > 0)) {
+                ksort($taxonomyLabels);
+                $ret['taxonomies'] = $taxonomyLabels;
+            }
+
+            return $ret;
+        }
+
+        /**
+         * "types" = all of getChanges(): posts, pages and the custom content types of the site, those that are public,
+         * have their own pages and are in the site search. Without attachments and the service types of page builders.
+         * @return array<int, string>
+         */
+        private function changesAllTypes()
+        {
+            $types = ['post', 'page'];
+            foreach (get_post_types(['public' => true, '_builtin' => false], 'objects') as $type) {
+                if (!($type instanceof WP_Post_Type)) {
+                    continue;
+                }
+                if (in_array($type->name, ['attachment', 'elementor_library', 'e-floating-buttons'], true)) {
+                    continue;
+                }
+                if (empty($type->publicly_queryable) || !empty($type->exclude_from_search)) {
+                    continue;
+                }
+                $types[] = $type->name;
+            }
+            return $types;
+        }
+
+        /**
+         * The url of the featured image (of a product: its image), '' when there is none
+         * @param WP_Post $post
+         * @return string
+         */
+        private function postImage($post)
+        {
+            $imageId = get_post_thumbnail_id($post->ID);
+            if (!is_numeric($imageId) || ((int)$imageId < 1)) {
+                return '';
+            }
+            $url = wp_get_attachment_url((int)$imageId);
+            return is_string($url) ? $url : '';
+        }
+
+        /**
+         * The terms of the post in its public taxonomies, by names: taxonomies by their name, terms by their name, so
+         * that the same post gives the same record. Without post formats and the attribute taxonomies of WooCommerce
+         * (pa_...: they are in the product attributes).
+         * @param WP_Post $post
+         * @param array<string, string> $labels taxonomy name => label, filled for the taxonomies met
+         * @return array<int, array<string, mixed>>
+         */
+        private function postTerms($post, &$labels)
+        {
+            $taxonomies = get_object_taxonomies($post->post_type, 'objects');
+            ksort($taxonomies);
+            $out = [];
+            foreach ($taxonomies as $taxonomy) {
+                if (!($taxonomy instanceof WP_Taxonomy)) {
+                    continue;
+                }
+                $name = (string)$taxonomy->name;
+                if (empty($taxonomy->public) || ($name === 'post_format') || (strpos($name, 'pa_') === 0)) {
+                    continue;
+                }
+                $terms = get_the_terms($post->ID, $name);
+                if (!is_array($terms)) {
+                    continue;
+                }
+                $names = [];
+                foreach ($terms as $term) {
+                    if ($term instanceof WP_Term) {
+                        $names[] = (string)$term->name;
+                    }
+                }
+                if (count($names) === 0) {
+                    continue;
+                }
+                sort($names, SORT_STRING);
+                $out[] = ['taxonomy' => $name, 'names' => $names];
+                $labels[$name] = (string)$taxonomy->label;
+            }
+            return $out;
+        }
+
+        /**
+         * A WooCommerce function ('wc_get_product') or method ([$product, 'get_price']); null when it does not exist.
+         * WooCommerce may be absent: nothing of it is called in the code directly.
+         * @param mixed $callable
+         * @param mixed ...$args
+         * @return mixed
+         */
+        private function wcCall($callable, ...$args)
+        {
+            return is_callable($callable) ? call_user_func_array($callable, $args) : null;
+        }
+
+        /**
+         * A method of a WooCommerce object as a string ('' when there is no such method or the value is not a scalar)
+         * @param mixed $object
+         * @param string $method
+         * @param mixed ...$args
+         * @return string
+         */
+        private function wcValue($object, $method, ...$args)
+        {
+            if (!is_object($object)) {
+                return '';
+            }
+            $value = $this->wcCall([$object, $method], ...$args);
+            if (is_bool($value)) {
+                return $value ? '1' : '';
+            }
+            return is_scalar($value) ? (string)$value : '';
+        }
+
+        /**
+         * A price as the shop shows it to a visitor (with or without the tax, as the shop is set), a string with the
+         * decimals of the shop; '' for an empty price
+         * @param mixed $product
+         * @param string $price
+         * @param bool $shown true when $price is already the shown one (prices of the variations)
+         * @return string
+         */
+        private function wcPrice($product, $price, $shown = false)
+        {
+            if ($price === '') {
+                return '';
+            }
+            $value = $shown ? $price : $this->wcCall('wc_get_price_to_display', $product, ['price' => $price]);
+            $decimals = $this->wcCall('wc_get_price_decimals');
+            $text = $this->wcCall('wc_format_decimal', $value, is_numeric($decimals) ? (int)$decimals : 2);
+            return is_scalar($text) ? (string)$text : '';
+        }
+
+        /**
+         * The data of a WooCommerce product a visitor sees on its page: kind, prices, SKU, availability, weight,
+         * dimensions, attributes. Never the stock quantity, sales, cost or any hidden field. null when the post is not
+         * a product or WooCommerce is not active.
+         * The prices of a product with variations are read through WooCommerce, which may refresh its own price cache
+         * (a transient), as it does when a visitor opens the product.
+         * @param WP_Post $post
+         * @return array<string, mixed>|null
+         */
+        private function postProduct($post)
+        {
+            if (($post->post_type !== 'product') || !function_exists('wc_get_product') || !function_exists('wc_get_price_to_display')) {
+                return null;
+            }
+            $product = $this->wcCall('wc_get_product', $post->ID);
+            if (!is_object($product) || ($this->wcValue($product, 'get_type') === '')) {
+                return null;
+            }
+
+            $kind = $this->wcValue($product, 'get_type');
+            $currency = $this->wcCall('get_woocommerce_currency');
+            $taxOn = $this->wcCall('wc_tax_enabled');
+            $taxShown = get_option('woocommerce_tax_display_shop');
+            $onSale = ($this->wcValue($product, 'is_on_sale') === '1');
+            $out = [
+                'kind' => $kind,
+                'currency' => is_scalar($currency) ? (string)$currency : '',
+                'tax' => ($taxOn && is_string($taxShown)) ? $taxShown : '',
+                'price' => '',
+                'regular_price' => '',
+                'sale_price' => '',
+                'on_sale' => $onSale ? 1 : 0,
+            ];
+
+            if ($kind === 'variable') {
+                $out['price_min'] = $this->wcPrice($product, $this->wcValue($product, 'get_variation_price', 'min', true), true);
+                $out['price_max'] = $this->wcPrice($product, $this->wcValue($product, 'get_variation_price', 'max', true), true);
+                $out['regular_price_min'] = $this->wcPrice($product, $this->wcValue($product, 'get_variation_regular_price', 'min', true), true);
+                $out['regular_price_max'] = $this->wcPrice($product, $this->wcValue($product, 'get_variation_regular_price', 'max', true), true);
+                $out['price'] = $out['price_min'];
+            } elseif ($kind === 'grouped') {
+                $min = null;
+                $max = null;
+                $children = $this->wcCall([$product, 'get_children']);
+                foreach (array_slice(is_array($children) ? $children : [], 0, 50) as $childId) {
+                    $child = is_numeric($childId) ? $this->wcCall('wc_get_product', (int)$childId) : null;
+                    if (!is_object($child) || ($this->wcValue($child, 'get_status') !== 'publish')) {
+                        continue;
+                    }
+                    $price = $this->wcPrice($child, $this->wcValue($child, 'get_price'));
+                    if ($price === '') {
+                        continue;
+                    }
+                    if (($min === null) || ((float)$price < (float)$min)) {
+                        $min = $price;
+                    }
+                    if (($max === null) || ((float)$price > (float)$max)) {
+                        $max = $price;
+                    }
+                }
+                $out['price_min'] = ($min === null) ? '' : $min;
+                $out['price_max'] = ($max === null) ? '' : $max;
+                $out['price'] = $out['price_min'];
+            } else {
+                $out['price'] = $this->wcPrice($product, $this->wcValue($product, 'get_price'));
+                $out['regular_price'] = $this->wcPrice($product, $this->wcValue($product, 'get_regular_price'));
+                $out['sale_price'] = $onSale ? $this->wcPrice($product, $this->wcValue($product, 'get_sale_price')) : '';
+            }
+
+            $out['sku'] = $this->wcValue($product, 'get_sku');
+            $out['in_stock'] = ($this->wcValue($product, 'is_in_stock') === '1') ? 1 : 0;
+            $out['stock_status'] = $this->wcValue($product, 'get_stock_status');
+            $out['catalog_visibility'] = $this->wcValue($product, 'get_catalog_visibility');
+
+            $weightUnit = get_option('woocommerce_weight_unit');
+            $dimensionUnit = get_option('woocommerce_dimension_unit');
+            $out['weight'] = $this->wcValue($product, 'get_weight');
+            $out['weight_unit'] = is_string($weightUnit) ? $weightUnit : '';
+            $out['dimensions'] = [
+                'length' => $this->wcValue($product, 'get_length'),
+                'width' => $this->wcValue($product, 'get_width'),
+                'height' => $this->wcValue($product, 'get_height'),
+            ];
+            $out['dimension_unit'] = is_string($dimensionUnit) ? $dimensionUnit : '';
+
+            if ($kind === 'external') {
+                $out['external_url'] = $this->wcValue($product, 'get_product_url');
+                $out['button_text'] = $this->wcValue($product, 'single_add_to_cart_text');
+            }
+
+            // only the attributes a visitor sees: shown on the product page or used to choose a variation
+            $attributes = [];
+            $list = $this->wcCall([$product, 'get_attributes']);
+            foreach ((is_array($list) ? $list : []) as $attribute) {
+                if (!is_object($attribute)) {
+                    continue;
+                }
+                $visible = ($this->wcValue($attribute, 'get_visible') === '1');
+                $forVariation = ($this->wcValue($attribute, 'get_variation') === '1');
+                if (!$visible && !$forVariation) {
+                    continue;
+                }
+                $name = $this->wcValue($attribute, 'get_name');
+                if ($name === '') {
+                    continue;
+                }
+                $label = $this->wcCall('wc_attribute_label', $name, $product);
+                if ($this->wcValue($attribute, 'is_taxonomy') === '1') {
+                    $values = $this->wcCall('wc_get_product_terms', $post->ID, $name, ['fields' => 'names']);
+                } else {
+                    $values = $this->wcCall([$attribute, 'get_options']);
+                }
+                $names = [];
+                foreach ((is_array($values) ? $values : []) as $value) {
+                    if (is_scalar($value) && ((string)$value !== '')) {
+                        $names[] = (string)$value;
+                    }
+                }
+                $attributes[] = [
+                    'name' => (is_scalar($label) && ((string)$label !== '')) ? (string)$label : $name,
+                    'values' => $names,
+                    'variation' => $forVariation ? 1 : 0,
+                ];
+            }
+            $out['attributes'] = $attributes;
+
+            return $out;
+        }
+
+        /**
+         * What the post is made with: a page builder (by its own mark of the post), the block editor or the classic one.
+         * The marks: Elementor "_elementor_edit_mode" (as in updatePost()), Beaver Builder "_fl_builder_enabled",
+         * SiteOrigin "panels_data", Brizy "brizy_enabled"; Divi and WPBakery keep their shortcodes in post_content.
+         * @param WP_Post $post
+         * @return string
+         */
+        private function postEditor($post)
+        {
+            $id = (int)$post->ID;
+            if (get_post_meta($id, '_elementor_edit_mode', true) === 'builder') {
+                return 'elementor';
+            }
+            if (!empty(get_post_meta($id, '_fl_builder_enabled', true))) {
+                return 'beaver';
+            }
+            if (!empty(get_post_meta($id, 'brizy_enabled', true))) {
+                return 'brizy';
+            }
+            if (!empty(get_post_meta($id, 'panels_data', true))) {
+                return 'siteorigin';
+            }
+            $content = $post->post_content;
+            if ((strpos($content, '[et_pb_section') !== false) || (strpos($content, '<!-- wp:divi/') !== false)) {
+                return 'divi';
+            }
+            if (strpos($content, '[vc_row') !== false) {
+                return 'wpbakery';
+            }
+            if (strpos($content, '<!-- wp:') !== false) {
+                return 'blocks';
+            }
+            return 'classic';
         }
 
         /**

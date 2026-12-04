@@ -16,7 +16,7 @@ if($this->plugin->isConnected()){
 	<h3 class="conection-message">
         <?php
         /* translators: displaying connection type */
-        echo esc_html(sprintf(__('Your site is %1s connected to SEOWRITING.AI', 'seowriting'), $seowritingConnType));
+        echo esc_html(sprintf(__('Your site is %1s connected to SEO WRITING', 'seowriting'), $seowritingConnType));
         ?>
     </h3>
     <a href="#<?php echo $seowritingConnected ? 'disconnect' : 'connect' ; ?>" id="seowriting_conection_button" class="button button-primary"><?php echo esc_html($seowritingBtnTxt); ?></a>

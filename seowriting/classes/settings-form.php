@@ -31,8 +31,8 @@ class SettingsForm
     public function menu_page()
     {
         $page = add_options_page(
-            'SEOWriting Settings',
-            'SEOWriting',
+            'SEO WRITING Settings',
+            'SEO WRITING',
             'manage_options',
             'seowriting-setting',
             [$this, 'render_page']
@@ -106,7 +106,8 @@ class SettingsForm
         if (isset($_GET['seved'])) {
             $notice = $this->getMessageBox(false, __('Settings updated successfully', 'seowriting'));
         }
-        return esc_html($notice);
+        // getMessageBox() escapes the text itself: esc_html() here showed its tags as text
+        return wp_kses_post($notice);
     }
 
     public function render_page()
@@ -247,7 +248,7 @@ class SettingsForm
             if ($this->plugin->isConnected()) {
                 $ret['success'] = true;
                 $ret['msg'] = $this->getMessageBox(false, 'Connection established');
-                $ret['body'] = __('Your site is connected to SEOWRITING.AI', 'seowriting');
+                $ret['body'] = __('Your site is connected to SEO WRITING', 'seowriting');
             } else {
                 $cur_user = wp_get_current_user();
 
@@ -278,7 +279,7 @@ class SettingsForm
             if ($result['status'] === 1) {
                 $ret['success'] = true;
                 $ret['msg'] = $this->getMessageBox(false, 'Connection terminated');
-                $ret['body'] = __('Your site is not connected to SEOWRITING.AI', 'seowriting');
+                $ret['body'] = __('Your site is not connected to SEO WRITING', 'seowriting');
             } elseif (isset($result['error'])) {
                 $ret['error'] = $this->getMessageBox(true, 'Error', $result['error']);
             }
