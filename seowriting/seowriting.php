@@ -2303,6 +2303,28 @@ if (!class_exists('SEOWriting')) {
         const OP_MAX_PIECE = 524288;
 
         /**
+         * A scalar field of a decoded row or answer as a string ('' when it is absent or not a scalar)
+         * @param mixed $data
+         * @param string $key
+         * @return string
+         */
+        private function opStr($data, $key)
+        {
+            return (is_array($data) && isset($data[$key]) && is_scalar($data[$key])) ? (string)$data[$key] : '';
+        }
+
+        /**
+         * A numeric field of a decoded row or answer as an int (0 when it is absent or not a number)
+         * @param mixed $data
+         * @param string $key
+         * @return int
+         */
+        private function opInt($data, $key)
+        {
+            return (is_array($data) && isset($data[$key]) && is_numeric($data[$key])) ? (int)$data[$key] : 0;
+        }
+
+        /**
          * The key of an operation from a request field: 8-64 characters A-Z a-z 0-9 _ -, '' when it is not one
          * @param array<mixed> $data
          * @param string $field
@@ -2320,8 +2342,8 @@ if (!class_exists('SEOWriting')) {
          */
         private function opJson($record)
         {
-            $time = isset($record['t']) ? (int)$record['t'] : time();
-            $state = isset($record['s']) ? (string)$record['s'] : 'started';
+            $time = isset($record['t']) ? $this->opInt($record, 't') : time();
+            $state = isset($record['s']) ? $this->opStr($record, 's') : 'started';
             unset($record['t'], $record['s']);
             $rest = wp_json_encode($record, JSON_UNESCAPED_SLASHES);
             if (!is_string($rest) || (strlen($rest) < 2)) {
@@ -2423,20 +2445,21 @@ if (!class_exists('SEOWriting')) {
                 return;
             }
             foreach ($names as $name) {
-                $key = substr((string)$name, strlen(self::OP_PREFIX));
+                $name = is_scalar($name) ? (string)$name : '';
+                $key = substr($name, strlen(self::OP_PREFIX));
                 $record = $this->opRead($key);
                 if (!is_array($record)) {
                     continue;
                 }
                 $tomb = [
-                    't' => isset($record['t']) ? (int)$record['t'] : 0,
+                    't' => $this->opInt($record, 't'),
                     's' => 'expired',
                     'a' => isset($record['a']) ? $record['a'] : '',
                     'was' => isset($record['s']) ? $record['s'] : '',
-                    'post_id' => isset($record['post_id']) ? (int)$record['post_id'] : 0,
+                    'post_id' => $this->opInt($record, 'post_id'),
                 ];
                 // the time stays the old one: the row is deleted a year after its last use
-                $wpdb->update($wpdb->options, ['option_value' => $this->opJson($tomb)], ['option_name' => (string)$name]);
+                $wpdb->update($wpdb->options, ['option_value' => $this->opJson($tomb)], ['option_name' => $name]);
             }
         }
 
@@ -2448,12 +2471,12 @@ if (!class_exists('SEOWriting')) {
          */
         private function opRepeat($record, $action)
         {
-            $state = isset($record['s']) ? (string)$record['s'] : '';
+            $state = $this->opStr($record, 's');
             if (!isset($record['a']) || ($record['a'] !== $action)) {
                 return ['result' => 0, 'error' => 'bad_key', 'reason' => 'key_of_other_action'];
             }
             if ($state === 'started') {
-                return ['result' => 0, 'error' => 'op_in_progress', 'since' => isset($record['since']) ? (int)$record['since'] : 0];
+                return ['result' => 0, 'error' => 'op_in_progress', 'since' => $this->opInt($record, 'since')];
             }
             if ($state === 'expired') {
                 return ['result' => 0, 'error' => 'op_expired'];
@@ -2481,7 +2504,7 @@ if (!class_exists('SEOWriting')) {
             }
             $out = [];
             foreach ($row as $k => $v) {
-                $out[(string)$k] = is_null($v) ? '' : (string)$v;
+                $out[(string)$k] = is_scalar($v) ? (string)$v : '';
             }
             return $out;
         }
@@ -2538,7 +2561,12 @@ if (!class_exists('SEOWriting')) {
         private function opSave($post_id, $fields, $force)
         {
             global $wpdb;
-            $update = array_merge(['ID' => $post_id], $fields);
+            $update = [
+                'ID' => $post_id,
+                'post_content' => $fields['post_content'],
+                'post_title' => $fields['post_title'],
+                'post_excerpt' => $fields['post_excerpt'],
+            ];
             $this->withRawSave(function () use ($update) {
                 return wp_update_post(wp_slash($update), true);
             });
@@ -2624,7 +2652,7 @@ if (!class_exists('SEOWriting')) {
                 } elseif (preg_match('#^<\s*(/?)\s*([a-zA-Z][a-zA-Z0-9-]*)(.*?)/?\s*>$#s', $part, $m)) {
                     $attrs = [];
                     foreach (wp_kses_hair($m[3], wp_allowed_protocols()) as $name => $attr) {
-                        $attrs[strtolower((string)$name)] = html_entity_decode(isset($attr['value']) ? (string)$attr['value'] : '', ENT_QUOTES, 'UTF-8');
+                        $attrs[strtolower((string)$name)] = html_entity_decode($this->opStr($attr, 'value'), ENT_QUOTES, 'UTF-8');
                     }
                     ksort($attrs);
                     $out[] = 't' . $m[1] . strtolower($m[2]) . ' ' . (string)wp_json_encode($attrs);
@@ -2776,9 +2804,9 @@ if (!class_exists('SEOWriting')) {
                 remove_action('wp_insert_post', $marker, 10);
             }
 
-            $ok = is_array($rs) && isset($rs['result']) && ((int)$rs['result'] === 1);
+            $ok = ($this->opInt($rs, 'result') === 1);
             $record['s'] = $ok ? 'done' : 'failed';
-            $record['post_id'] = $ok ? (int)$rs['post_id'] : $marked;
+            $record['post_id'] = $ok ? $this->opInt($rs, 'post_id') : $marked;
             $record['answer'] = is_array($rs) ? $rs : ['result' => 0, 'error' => 'publish_failed'];
             $this->opWrite($key, $record);
             return $record['answer'];
@@ -2926,16 +2954,16 @@ if (!class_exists('SEOWriting')) {
                 return $fail(['result' => 0, 'error' => 'op_not_done']);
             }
             if (!empty($patch['undone_by'])) {
-                return $fail(['result' => 0, 'error' => 'already_undone', 'undone_by' => (string)$patch['undone_by']]);
+                return $fail(['result' => 0, 'error' => 'already_undone', 'undone_by' => $this->opStr($patch, 'undone_by')]);
             }
-            $post_id = isset($patch['post_id']) ? (int)$patch['post_id'] : 0;
+            $post_id = $this->opInt($patch, 'post_id');
             $record['post_id'] = $post_id;
             $before = [
-                'post_content' => (string)base64_decode(isset($patch['undo']['content']) ? (string)$patch['undo']['content'] : '', true),
-                'post_title' => (string)base64_decode(isset($patch['undo']['title']) ? (string)$patch['undo']['title'] : '', true),
-                'post_excerpt' => (string)base64_decode(isset($patch['undo']['excerpt']) ? (string)$patch['undo']['excerpt'] : '', true),
+                'post_content' => (string)base64_decode($this->opStr($patch['undo'], 'content'), true),
+                'post_title' => (string)base64_decode($this->opStr($patch['undo'], 'title'), true),
+                'post_excerpt' => (string)base64_decode($this->opStr($patch['undo'], 'excerpt'), true),
             ];
-            $before_sha = isset($patch['before_sha256']) ? (string)$patch['before_sha256'] : '';
+            $before_sha = $this->opStr($patch, 'before_sha256');
             if (hash('sha256', $before['post_content']) !== $before_sha) {
                 return $fail(['result' => 0, 'error' => 'op_broken']);
             }
@@ -2962,7 +2990,7 @@ if (!class_exists('SEOWriting')) {
                 // already as before (put back by someone else): nothing to write
                 return $done();
             }
-            if (($current !== (isset($patch['after_sha256']) ? (string)$patch['after_sha256'] : ''))
+            if (($current !== ($this->opStr($patch, 'after_sha256')))
                 || ($row['post_title'] !== $before['post_title'])
                 || ($row['post_excerpt'] !== $before['post_excerpt'])
             ) {
@@ -3001,10 +3029,10 @@ if (!class_exists('SEOWriting')) {
             }
             $this->opTouch($key);
             $op = [
-                'state' => isset($record['s']) ? (string)$record['s'] : '',
-                'action' => isset($record['a']) ? (string)$record['a'] : '',
-                'post_id' => isset($record['post_id']) ? (int)$record['post_id'] : 0,
-                'since' => isset($record['since']) ? (int)$record['since'] : 0,
+                'state' => $this->opStr($record, 's'),
+                'action' => $this->opStr($record, 'a'),
+                'post_id' => $this->opInt($record, 'post_id'),
+                'since' => $this->opInt($record, 'since'),
             ];
             foreach (['before_sha256', 'after_sha256', 'undo_of', 'undone_by', 'answer'] as $field) {
                 if (isset($record[$field])) {
