@@ -626,6 +626,12 @@ if (!class_exists('SEOWriting')) {
                         $rs = $this->undoPatch($post);
                     } elseif ($action === 'get_op') {
                         $rs = $this->getOp($post);
+                    } elseif ($action === 'get_elementor') {
+                        $rs = $this->getElementor($post);
+                    } elseif ($action === 'patch_elementor') {
+                        $rs = $this->patchElementor($post);
+                    } elseif ($action === 'undo_elementor') {
+                        $rs = $this->undoElementor($post);
                     } else {
                         $rs = [
                             'error' => 'Plugin does not support this feature'
@@ -3057,6 +3063,710 @@ if (!class_exists('SEOWriting')) {
                 }
             }
             return ['result' => 1, 'op' => $op];
+        }
+
+        /**
+         * Elementor (1.17.0, milestone 4 step D4): get_elementor, patch_elementor, undo_elementor. A post made in Elementor
+         * shows the tree of _elementor_data, not post_content, so the careful edit of patch_post cannot change it. These
+         * actions work on the tree: the sha256 of the exact string of _elementor_data is the version, the edits name
+         * elements by their ids. The keys live in the rows of the operations above (get_op answers them too), the copy
+         * "before" holds both the tree and post_content. Nothing above is changed by them.
+         */
+        const EL_DATA_META = '_elementor_data';
+        const EL_MAX_IDS = 20;
+        const EL_MAX_BYTES = 2000000;
+        const EL_CSS_CLASS = 'Elementor\\Core\\Files\\CSS\\Post';
+
+        /**
+         * The string of _elementor_data exactly as it is stored, read past every cache; null when the post has none
+         * @param int $post_id
+         * @return string|null
+         */
+        private function elData($post_id)
+        {
+            global $wpdb;
+            $value = $wpdb->get_var($wpdb->prepare(
+                "SELECT meta_value FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key = %s ORDER BY meta_id LIMIT 1",
+                $post_id,
+                self::EL_DATA_META
+            ));
+            return is_string($value) ? $value : null;
+        }
+
+        /**
+         * Elementor is there and has what a careful save needs: '' or elementor_off / elementor_old
+         * @return string
+         */
+        private function elReady()
+        {
+            if (!class_exists('Elementor\\Plugin')) {
+                return 'elementor_off';
+            }
+            $db = $this->elDb();
+            if (!is_object($db) || !method_exists($db, 'save_plain_text') || !class_exists(self::EL_CSS_CLASS)) {
+                return 'elementor_old';
+            }
+            return '';
+        }
+
+        /**
+         * The database helper of Elementor (Plugin::$instance->db), null when there is none. The classes of Elementor are
+         * named by strings: the plugin must load and pass its checks on sites without Elementor
+         * @return object|null
+         */
+        private function elDb()
+        {
+            $class = 'Elementor\\Plugin';
+            if (!class_exists($class) || !property_exists($class, 'instance')) {
+                return null;
+            }
+            $instance = $class::$instance;
+            if (!is_object($instance) || !isset($instance->db) || !is_object($instance->db)) {
+                return null;
+            }
+            return $instance->db;
+        }
+
+        /**
+         * A published post made in Elementor with its tree: [row, data, ''] or [null, '', error]
+         * @param int $post_id
+         * @return array{0: array<string, string>|null, 1: string, 2: string}
+         */
+        private function elPost($post_id)
+        {
+            $row = ($post_id > 0) ? $this->opPostRow($post_id) : null;
+            if (!is_array($row) || !in_array($row['post_type'], $this->getPostTypes(), true)) {
+                return [null, '', 'post_not_found'];
+            }
+            if ($row['post_status'] !== 'publish') {
+                return [null, '', 'not_published'];
+            }
+            if ($row['post_password'] !== '') {
+                return [null, '', 'password'];
+            }
+            if (get_post_meta($post_id, '_elementor_edit_mode', true) !== 'builder') {
+                return [null, '', 'not_elementor'];
+            }
+            $data = $this->elData($post_id);
+            if (!is_string($data) || ($data === '')) {
+                return [null, '', 'not_elementor'];
+            }
+            if (strlen($data) + strlen($row['post_content']) > self::OP_MAX_CONTENT) {
+                return [null, '', 'too_large'];
+            }
+            return [$row, $data, ''];
+        }
+
+        /**
+         * Webhook action "get_elementor": the tree of posts made in Elementor, exactly as stored (post_ids = "12,15", at most
+         * 20). Read only. A post that is not published, has a password or is not an Elementor post comes with its error;
+         * when the answer would pass 2 MB the rest comes with the error "later" (ask again).
+         * @param array<mixed> $data
+         * @return array<string, mixed>
+         */
+        private function getElementor($data)
+        {
+            $list = $this->changesParam($data, 'post_ids');
+            if (!preg_match('/^[1-9][0-9]{0,19}(,[1-9][0-9]{0,19})*$/', $list)) {
+                return ['result' => 0, 'error' => 'bad_request'];
+            }
+            $ids = array_values(array_unique(array_map('intval', explode(',', $list))));
+            if (count($ids) > self::EL_MAX_IDS) {
+                return ['result' => 0, 'error' => 'bad_request'];
+            }
+            $ready = $this->elReady();
+            $posts = [];
+            $bytes = 0;
+            foreach ($ids as $id) {
+                if ($ready === 'elementor_off') {
+                    $posts[] = ['post_id' => $id, 'error' => 'elementor_off'];
+                    continue;
+                }
+                list($row, $tree, $error) = $this->elPost($id);
+                if (!is_array($row)) {
+                    $posts[] = ['post_id' => $id, 'error' => $error];
+                    continue;
+                }
+                if (($bytes > 0) && ($bytes + strlen($tree) > self::EL_MAX_BYTES)) {
+                    $posts[] = ['post_id' => $id, 'error' => 'later'];
+                    continue;
+                }
+                $bytes += strlen($tree);
+                $posts[] = [
+                    'post_id' => $id,
+                    'data' => $tree,
+                    'data_sha256' => hash('sha256', $tree),
+                    'content_sha256' => hash('sha256', $row['post_content']),
+                    'modified_gmt' => $row['post_modified_gmt'],
+                ];
+            }
+            return [
+                'result' => 1,
+                'elementor' => defined('ELEMENTOR_VERSION') ? (string)constant('ELEMENTOR_VERSION') : '',
+                'posts' => $posts,
+            ];
+        }
+
+        /**
+         * Every element of a tree by id: id => [the element, count]
+         * @param mixed $list
+         * @param array<string, array{0: array<mixed>, 1: int}> $map
+         * @return void
+         */
+        private function elIndex($list, &$map)
+        {
+            if (!is_array($list)) {
+                return;
+            }
+            foreach ($list as $el) {
+                if (!is_array($el)) {
+                    continue;
+                }
+                $id = (isset($el['id']) && is_string($el['id'])) ? $el['id'] : '';
+                if ($id !== '') {
+                    $map[$id] = [$el, isset($map[$id]) ? $map[$id][1] + 1 : 1];
+                }
+                if (isset($el['elements'])) {
+                    $this->elIndex($el['elements'], $map);
+                }
+            }
+        }
+
+        /**
+         * Settings of a widget without its text: what makes its look, in a stable form
+         * @param mixed $settings
+         * @param string $type
+         * @return string
+         */
+        private function elLook($settings, $type)
+        {
+            if (!is_array($settings)) {
+                return '[]';
+            }
+            unset($settings['title'], $settings['header_size'], $settings['editor']);
+            $sort = function ($a) use (&$sort) {
+                if (is_array($a)) {
+                    ksort($a);
+                    foreach ($a as $k => $v) {
+                        $a[$k] = $sort($v);
+                    }
+                }
+                return $a;
+            };
+            $json = wp_json_encode($sort($settings));
+            return is_string($json) ? $json : '';
+        }
+
+        /**
+         * A new element of a patch: a heading or a text widget with an id the tree does not have, its text clean, its look
+         * none or the look of a widget of the same kind in this post. '' or the reason
+         * @param mixed $el
+         * @param array<string, array{0: array<mixed>, 1: int}> $map
+         * @param array<string, bool> $looks "type look" of the widgets of the post
+         * @return string
+         */
+        private function elNewWidget($el, $map, $looks)
+        {
+            if (!is_array($el)) {
+                return 'not_element';
+            }
+            $keys = array_keys($el);
+            sort($keys);
+            if (($keys !== ['elType', 'elements', 'id', 'settings', 'widgetType']) && ($keys !== ['elType', 'elements', 'id', 'isInner', 'settings', 'widgetType'])) {
+                return 'fields';
+            }
+            $id = is_string($el['id']) ? $el['id'] : '';
+            if (!preg_match('/^[0-9a-f]{7}$/', $id) || isset($map[$id])) {
+                return 'id';
+            }
+            if (($el['elType'] !== 'widget') || ($el['elements'] !== []) || (isset($el['isInner']) && !is_bool($el['isInner'])) || !is_array($el['settings'])) {
+                return 'fields';
+            }
+            $type = is_string($el['widgetType']) ? $el['widgetType'] : '';
+            $s = $el['settings'];
+            if ($type === 'heading') {
+                $title = (isset($s['title']) && is_string($s['title'])) ? $s['title'] : '';
+                $size = (isset($s['header_size']) && is_string($s['header_size'])) ? $s['header_size'] : '';
+                if (($title === '') || !in_array($size, ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'], true) || isset($s['editor'])) {
+                    return 'heading';
+                }
+                if (!$this->patchPieceClean($title) || (strpos($title, '<img') !== false)) {
+                    return 'piece_cleaned';
+                }
+            } elseif ($type === 'text-editor') {
+                $text = (isset($s['editor']) && is_string($s['editor'])) ? $s['editor'] : '';
+                if (($text === '') || (strlen($text) > self::OP_MAX_PIECE) || !preg_match('//u', $text) || isset($s['title']) || isset($s['header_size'])) {
+                    return 'text';
+                }
+                if (!$this->patchPieceClean($text)) {
+                    return 'piece_cleaned';
+                }
+                if (!$this->patchImagesLocal($text)) {
+                    return 'foreign_image';
+                }
+            } else {
+                return 'type';
+            }
+            $look = $this->elLook($s, $type);
+            if (($look !== '[]') && !isset($looks[$type . ' ' . $look])) {
+                return 'look';
+            }
+            return '';
+        }
+
+        /**
+         * Puts $put in place of the siblings $ids (or right after the element $ids[0] when $after), wherever they stand
+         * @param array<mixed> $list
+         * @param array<int, string> $ids
+         * @param array<int, mixed> $put
+         * @param bool $after
+         * @return array{0: array<mixed>, 1: int} the new list, 1 - done, 0 - not found, -1 - the ids are not siblings in order
+         */
+        private function elSplice($list, $ids, $put, $after)
+        {
+            $n = count($list);
+            for ($i = 0; $i < $n; $i++) {
+                $el = isset($list[$i]) ? $list[$i] : null;
+                if (!is_array($el)) {
+                    continue;
+                }
+                if (isset($el['id']) && ($el['id'] === $ids[0])) {
+                    for ($k = 1; $k < count($ids); $k++) {
+                        $next = isset($list[$i + $k]) ? $list[$i + $k] : null;
+                        if (!is_array($next) || !isset($next['id']) || ($next['id'] !== $ids[$k])) {
+                            return [$list, -1];
+                        }
+                    }
+                    array_splice($list, $after ? $i + 1 : $i, $after ? 0 : count($ids), $put);
+                    return [$list, 1];
+                }
+                if (isset($el['elements']) && is_array($el['elements']) && (array_values($el['elements']) === $el['elements'])) {
+                    list($sub, $found) = $this->elSplice($el['elements'], $ids, $put, $after);
+                    if ($found !== 0) {
+                        $el['elements'] = $sub;
+                        $list[$i] = $el;
+                        return [$list, $found];
+                    }
+                }
+            }
+            return [$list, 0];
+        }
+
+        /**
+         * Sets the HTML of the text widget $id
+         * @param array<mixed> $list
+         * @param string $id
+         * @param string $html
+         * @return array{0: array<mixed>, 1: bool}
+         */
+        private function elSetText($list, $id, $html)
+        {
+            foreach ($list as $i => $el) {
+                if (!is_array($el)) {
+                    continue;
+                }
+                if (isset($el['id']) && ($el['id'] === $id)) {
+                    $el['settings']['editor'] = $html;
+                    $list[$i] = $el;
+                    return [$list, true];
+                }
+                if (isset($el['elements']) && is_array($el['elements'])) {
+                    list($sub, $found) = $this->elSetText($el['elements'], $id, $html);
+                    if ($found) {
+                        $el['elements'] = $sub;
+                        $list[$i] = $el;
+                        return [$list, true];
+                    }
+                }
+            }
+            return [$list, false];
+        }
+
+        /**
+         * The operations of a patch applied to the tree. Each names elements of the tree as it is now:
+         *   {"op":"replace","ids":[...],"put":[...]} - siblings in order are replaced by the elements of put;
+         *   {"op":"after","id":"...","put":[...]} - the elements of put go right after the element;
+         *   {"op":"html","id":"...","base_sha256":"...","edits":[{at,cut,put}]} - edits of the HTML of one text widget,
+         *   as patch_post does them on post_content.
+         * An element of put is either one of the elements this "replace" takes away, exactly as it is (kept), or a new
+         * heading or text widget (elNewWidget()). An element is touched by one operation at most.
+         * Returns [the new tree, '', ''] or [[], error, detail]
+         * @param string $json
+         * @param array<mixed> $tree
+         * @return array{0: array<mixed>, 1: string, 2: string}
+         */
+        private function elApply($json, $tree)
+        {
+            $ops = json_decode($json, true);
+            if (!is_array($ops) || (count($ops) === 0) || (count($ops) > self::OP_MAX_EDITS) || (array_keys($ops) !== range(0, count($ops) - 1))) {
+                return [[], 'bad_ops', 'list'];
+            }
+            $map = [];
+            $this->elIndex($tree, $map);
+            $looks = [];
+            foreach ($map as $item) {
+                $el = $item[0];
+                if (isset($el['widgetType']) && is_string($el['widgetType']) && in_array($el['widgetType'], ['heading', 'text-editor'], true)) {
+                    $looks[$el['widgetType'] . ' ' . $this->elLook(isset($el['settings']) ? $el['settings'] : [], $el['widgetType'])] = true;
+                }
+            }
+            $touched = [];
+            $new_ids = [];
+            foreach ($ops as $n => $op) {
+                $kind = is_array($op) && isset($op['op']) && is_string($op['op']) ? $op['op'] : '';
+                if ($kind === 'html') {
+                    $id = (isset($op['id']) && is_string($op['id'])) ? $op['id'] : '';
+                    $base = (isset($op['base_sha256']) && is_string($op['base_sha256'])) ? $op['base_sha256'] : '';
+                    if (!isset($map[$id]) || ($map[$id][1] !== 1) || isset($touched[$id]) || !isset($op['edits']) || !is_array($op['edits'])) {
+                        return [[], 'bad_ops', 'op ' . $n];
+                    }
+                    $el = $map[$id][0];
+                    $html = (isset($el['widgetType'], $el['settings']['editor']) && ($el['widgetType'] === 'text-editor') && is_string($el['settings']['editor']))
+                        ? $el['settings']['editor'] : null;
+                    if (!is_string($html)) {
+                        return [[], 'bad_ops', 'op ' . $n . ' not a text widget'];
+                    }
+                    if (hash('sha256', $html) !== $base) {
+                        return [[], 'version_mismatch', 'op ' . $n];
+                    }
+                    $edits_json = wp_json_encode($op['edits']);
+                    list($edits, $error, $index) = $this->patchEdits(is_string($edits_json) ? $edits_json : '', $html);
+                    if ($error !== '') {
+                        return [[], 'bad_ops', 'op ' . $n . ' edit ' . $index];
+                    }
+                    foreach ($edits as $e) {
+                        if (!$this->patchPieceClean($e['put'])) {
+                            return [[], 'piece_cleaned', 'op ' . $n . ' edit ' . $e['i']];
+                        }
+                        if (!$this->patchImagesLocal($e['put'])) {
+                            return [[], 'foreign_image', 'op ' . $n . ' edit ' . $e['i']];
+                        }
+                        $html = substr($html, 0, $e['at']) . $e['put'] . substr($html, $e['at'] + $e['cut']);
+                    }
+                    list($tree, $found) = $this->elSetText($tree, $id, $html);
+                    if (!$found) {
+                        return [[], 'bad_ops', 'op ' . $n];
+                    }
+                    $touched[$id] = true;
+                    continue;
+                }
+                if ((($kind !== 'replace') && ($kind !== 'after')) || !isset($op['put']) || !is_array($op['put'])
+                    || (count($op['put']) === 0) || (array_keys($op['put']) !== range(0, count($op['put']) - 1))
+                ) {
+                    return [[], 'bad_ops', 'op ' . $n];
+                }
+                $given = [];
+                if ($kind === 'replace') {
+                    $given = (isset($op['ids']) && is_array($op['ids'])) ? array_values($op['ids']) : [];
+                } elseif (isset($op['id'])) {
+                    $given = [$op['id']];
+                }
+                if ((count($given) === 0) || (count($given) > 500)) {
+                    return [[], 'bad_ops', 'op ' . $n];
+                }
+                $ids = [];
+                $taken = [];
+                foreach ($given as $id) {
+                    if (!is_string($id) || !isset($map[$id]) || ($map[$id][1] !== 1) || isset($touched[$id]) || isset($taken[$id])) {
+                        return [[], 'bad_ops', 'op ' . $n . ' id'];
+                    }
+                    $ids[] = $id;
+                    $taken[$id] = $map[$id][0];
+                }
+                $put = array_values($op['put']);
+                foreach ($put as $k => $el) {
+                    $pid = (is_array($el) && isset($el['id']) && is_string($el['id'])) ? $el['id'] : '';
+                    if (($kind === 'replace') && isset($taken[$pid])) {
+                        // an element this replace takes away, put back exactly as it was
+                        if ($el !== $taken[$pid]) {
+                            return [[], 'bad_piece', 'op ' . $n . ' put ' . $k . ' kept element changed'];
+                        }
+                        unset($taken[$pid]);
+                        $touched[$pid] = true;
+                        continue;
+                    }
+                    $why = isset($new_ids[$pid]) ? 'id' : $this->elNewWidget($el, $map, $looks);
+                    if ($why !== '') {
+                        $error = in_array($why, ['piece_cleaned', 'foreign_image'], true) ? $why : 'bad_piece';
+                        return [[], $error, 'op ' . $n . ' put ' . $k . ' ' . $why];
+                    }
+                    $new_ids[$pid] = true;
+                }
+                foreach ($ids as $id) {
+                    $touched[$id] = true;
+                }
+                list($tree, $found) = $this->elSplice($tree, $ids, $put, $kind === 'after');
+                if ($found !== 1) {
+                    return [[], 'bad_ops', 'op ' . $n . (($found < 0) ? ' not siblings' : ' not found')];
+                }
+            }
+            return [$tree, '', ''];
+        }
+
+        /**
+         * Writes the tree as the editor of Elementor saves it for an administrator (the string as it is, then
+         * DB::save_plain_text() for post_content), with the cleaning filters of WordPress off for the save of post_content
+         * (as patch_post: without a logged-in user WordPress would clean the whole text), then drops what Elementor keeps
+         * of the old tree: the CSS of the post, the cache of its elements and the list of its assets (each is made again
+         * at the next view). $content: a post_content to put back byte for byte (the restore), null - Elementor makes it.
+         * @param int $post_id
+         * @param string $tree
+         * @param string|null $content
+         * @return void
+         */
+        private function elWrite($post_id, $tree, $content)
+        {
+            global $wpdb;
+            // straight into the row, as the string is: update_metadata() would pass it through the sanitize callback Elementor
+            // registers for _elementor_data (Elementor 4: wp_kses over the whole tree and a new JSON string when the user
+            // lacks unfiltered_html, and a webhook has no user), which changes the parts of the tree we did not touch. The new
+            // pieces were checked by the cleaning of update_post first (elApply()), as patch_post does it
+            $written = $wpdb->update($wpdb->postmeta, ['meta_value' => $tree], ['post_id' => $post_id, 'meta_key' => self::EL_DATA_META]);
+            wp_cache_delete($post_id, 'post_meta');
+            if ($written === false) {
+                throw new \RuntimeException('meta_not_written');
+            }
+            if (is_null($content)) {
+                $db = $this->elDb();
+                if (!is_object($db) || !method_exists($db, 'save_plain_text')) {
+                    throw new \RuntimeException('elementor_old');
+                }
+                $this->withRawSave(function () use ($db, $post_id) {
+                    $db->save_plain_text($post_id);
+                    return true;
+                });
+            } else {
+                $row = $this->opPostRow($post_id);
+                if (is_array($row)) {
+                    $this->opSave($post_id, ['post_content' => $content, 'post_title' => $row['post_title'], 'post_excerpt' => $row['post_excerpt']], true);
+                }
+            }
+            try {
+                $create = [self::EL_CSS_CLASS, 'create'];
+                $css = is_callable($create) ? call_user_func($create, $post_id) : null;
+                if (is_object($css) && method_exists($css, 'delete')) {
+                    $css->delete();
+                }
+            } catch (\Throwable $e) {
+                delete_post_meta($post_id, '_elementor_css');
+            }
+            delete_post_meta($post_id, '_elementor_element_cache');
+            delete_post_meta($post_id, '_elementor_page_assets');
+            clean_post_cache($post_id);
+        }
+
+        /**
+         * Webhook action "patch_elementor": changes only the named elements of the tree of a published Elementor post,
+         * when the tree is still the version the operations were made for (base_sha256 = sha256 of the string of
+         * _elementor_data). The copy "before" (the tree and post_content) goes into the row of the key first. After the save
+         * the stored tree must be exactly the new one, and the title, excerpt and status the same; otherwise the copy
+         * "before" is put back and the answer is save_changed_other.
+         * @param array<mixed> $data
+         * @return array<string, mixed>
+         */
+        private function patchElementor($data)
+        {
+            $key = $this->opKey($data);
+            if ($key === '') {
+                return ['result' => 0, 'error' => 'bad_key'];
+            }
+            $this->opCleanUp();
+            $post_id = (isset($data['post_id']) && is_numeric($data['post_id'])) ? (int)$data['post_id'] : 0;
+            $record = ['t' => time(), 's' => 'started', 'a' => 'patch_elementor', 'since' => time(), 'post_id' => $post_id];
+            if (!$this->opClaim($key, $record)) {
+                $old = $this->opRead($key);
+                return is_array($old) ? $this->opRepeat($old, 'patch_elementor') : ['result' => 0, 'error' => 'op_store_failed'];
+            }
+            $fail = function ($answer) use ($key, &$record) {
+                $record['s'] = 'failed';
+                $record['answer'] = $answer;
+                if (!isset($answer['restored']) || ($answer['restored'] === 1)) {
+                    unset($record['undo']);
+                }
+                $this->opWrite($key, $record);
+                return $answer;
+            };
+
+            $base = strtolower($this->changesParam($data, 'base_sha256'));
+            $json = (isset($data['ops_json']) && is_string($data['ops_json'])) ? $data['ops_json'] : '';
+            if (!preg_match('/^[0-9a-f]{64}$/', $base) || ($json === '')) {
+                return $fail(['result' => 0, 'error' => 'bad_request']);
+            }
+            $ready = $this->elReady();
+            if ($ready !== '') {
+                return $fail(['result' => 0, 'error' => $ready]);
+            }
+            list($row, $tree_raw, $error) = $this->elPost($post_id);
+            if (!is_array($row)) {
+                return $fail(['result' => 0, 'error' => $error]);
+            }
+            $current = hash('sha256', $tree_raw);
+            if ($current !== $base) {
+                return $fail(['result' => 0, 'error' => 'version_mismatch', 'current_sha256' => $current]);
+            }
+            $tree = json_decode($tree_raw, true);
+            if (!is_array($tree) || (array_values($tree) !== $tree)) {
+                return $fail(['result' => 0, 'error' => 'bad_ops', 'detail' => 'tree']);
+            }
+            list($new_tree, $error, $detail) = $this->elApply($json, $tree);
+            if ($error !== '') {
+                return $fail(['result' => 0, 'error' => $error, 'detail' => $detail]);
+            }
+            $new = wp_json_encode($new_tree);
+            if (!is_string($new) || ($new === '')) {
+                return $fail(['result' => 0, 'error' => 'bad_ops', 'detail' => 'encode']);
+            }
+            if (($new_tree === $tree) || ($new === $tree_raw)) {
+                return $fail(['result' => 0, 'error' => 'bad_ops', 'detail' => 'no_change']);
+            }
+
+            $content = $row['post_content'];
+            $after = hash('sha256', $new);
+            $record['before_sha256'] = $current;
+            $record['after_sha256'] = $after;
+            $record['content_before_sha256'] = hash('sha256', $content);
+            $record['undo'] = ['data' => base64_encode($tree_raw), 'content' => base64_encode($content)];
+            if (!$this->opWrite($key, $record)) {
+                return $fail(['result' => 0, 'error' => 'op_store_failed']);
+            }
+
+            @set_time_limit(120);
+            $broke = '';
+            try {
+                $this->elWrite($post_id, $new, null);
+            } catch (\Throwable $e) {
+                $broke = 'exception';
+            }
+            $saved = $this->opPostRow($post_id);
+            $stored = $this->elData($post_id);
+            $same = ($broke === '') && is_array($saved) && ($stored === $new) && ($saved['post_status'] === 'publish')
+                && ($saved['post_title'] === $row['post_title']) && ($saved['post_excerpt'] === $row['post_excerpt'])
+                && (get_post_meta($post_id, '_elementor_edit_mode', true) === 'builder');
+            if (!$same) {
+                try {
+                    $this->elWrite($post_id, $tree_raw, $content);
+                } catch (\Throwable $e) {
+                    // the check below tells
+                }
+                $back = $this->opPostRow($post_id);
+                $restored = is_array($back) && ($back['post_content'] === $content) && ($this->elData($post_id) === $tree_raw);
+                return $fail(['result' => 0, 'error' => 'save_changed_other', 'restored' => $restored ? 1 : 0]);
+            }
+
+            $record['content_after_sha256'] = hash('sha256', $saved['post_content']);
+            $record['s'] = 'done';
+            $record['answer'] = [
+                'result' => 1,
+                'post_id' => $post_id,
+                'before_sha256' => $current,
+                'after_sha256' => $after,
+                'content_after_sha256' => $record['content_after_sha256'],
+                'modified_gmt' => $saved['post_modified_gmt'],
+                'url' => get_permalink($post_id),
+                'op' => 'done',
+            ];
+            $this->opWrite($key, $record);
+            return $record['answer'];
+        }
+
+        /**
+         * Webhook action "undo_elementor": puts back the copy "before" of a done patch_elementor (undo_of = its key): the
+         * tree and post_content byte for byte, only while the post is exactly as that patch left it (its tree and its
+         * post_content). No text from outside is taken. Run at most once per key; a patch is undone once.
+         * @param array<mixed> $data
+         * @return array<string, mixed>
+         */
+        private function undoElementor($data)
+        {
+            $key = $this->opKey($data);
+            $of = $this->opKey($data, 'undo_of');
+            if (($key === '') || ($of === '') || ($key === $of)) {
+                return ['result' => 0, 'error' => 'bad_key'];
+            }
+            $this->opCleanUp();
+            $record = ['t' => time(), 's' => 'started', 'a' => 'undo_elementor', 'since' => time(), 'undo_of' => $of, 'post_id' => 0];
+            if (!$this->opClaim($key, $record)) {
+                $old = $this->opRead($key);
+                return is_array($old) ? $this->opRepeat($old, 'undo_elementor') : ['result' => 0, 'error' => 'op_store_failed'];
+            }
+            $fail = function ($answer) use ($key, &$record) {
+                $record['s'] = 'failed';
+                $record['answer'] = $answer;
+                $this->opWrite($key, $record);
+                return $answer;
+            };
+
+            $patch = $this->opRead($of);
+            if (!is_array($patch) || !isset($patch['a']) || ($patch['a'] !== 'patch_elementor')) {
+                return $fail(['result' => 0, 'error' => 'op_not_found']);
+            }
+            $this->opTouch($of);
+            if (isset($patch['s']) && ($patch['s'] === 'expired')) {
+                return $fail(['result' => 0, 'error' => 'undo_expired']);
+            }
+            if (!isset($patch['s']) || ($patch['s'] !== 'done') || !isset($patch['undo']) || !is_array($patch['undo'])) {
+                return $fail(['result' => 0, 'error' => 'op_not_done']);
+            }
+            if (!empty($patch['undone_by'])) {
+                return $fail(['result' => 0, 'error' => 'already_undone', 'undone_by' => $this->opStr($patch, 'undone_by')]);
+            }
+            $post_id = $this->opInt($patch, 'post_id');
+            $record['post_id'] = $post_id;
+            $tree = (string)base64_decode($this->opStr($patch['undo'], 'data'), true);
+            $content = (string)base64_decode($this->opStr($patch['undo'], 'content'), true);
+            $before_sha = $this->opStr($patch, 'before_sha256');
+            if ((hash('sha256', $tree) !== $before_sha) || (hash('sha256', $content) !== $this->opStr($patch, 'content_before_sha256'))) {
+                return $fail(['result' => 0, 'error' => 'op_broken']);
+            }
+            $ready = $this->elReady();
+            if ($ready !== '') {
+                return $fail(['result' => 0, 'error' => $ready]);
+            }
+            $row = $this->opPostRow($post_id);
+            if (!is_array($row) || in_array($row['post_status'], ['trash', 'auto-draft', 'inherit'], true)) {
+                return $fail(['result' => 0, 'error' => 'post_not_found']);
+            }
+            $stored = $this->elData($post_id);
+            $current = is_string($stored) ? hash('sha256', $stored) : '';
+            $done = function () use ($key, $of, $patch, $post_id, $before_sha, &$record) {
+                $patch['undone_by'] = $key;
+                $this->opWrite($of, $patch);
+                $record['s'] = 'done';
+                $record['answer'] = [
+                    'result' => 1,
+                    'post_id' => $post_id,
+                    'after_sha256' => $before_sha,
+                    'url' => get_permalink($post_id),
+                    'op' => 'done',
+                ];
+                $this->opWrite($key, $record);
+                return $record['answer'];
+            };
+            if (($current === $before_sha) && ($row['post_content'] === $content)) {
+                // already as before (put back by someone else): nothing to write
+                return $done();
+            }
+            if (($current !== $this->opStr($patch, 'after_sha256'))
+                || (hash('sha256', $row['post_content']) !== $this->opStr($patch, 'content_after_sha256'))
+                || (get_post_meta($post_id, '_elementor_edit_mode', true) !== 'builder')
+            ) {
+                return $fail(['result' => 0, 'error' => 'changed_since', 'current_sha256' => $current]);
+            }
+            if ($row['post_status'] !== 'publish') {
+                return $fail(['result' => 0, 'error' => 'not_published']);
+            }
+
+            @set_time_limit(120);
+            try {
+                $this->elWrite($post_id, $tree, $content);
+            } catch (\Throwable $e) {
+                // the check below tells
+            }
+            $back = $this->opPostRow($post_id);
+            if (!is_array($back) || ($back['post_content'] !== $content) || ($this->elData($post_id) !== $tree)) {
+                return $fail(['result' => 0, 'error' => 'save_changed_other', 'restored' => 0]);
+            }
+            return $done();
         }
 
         /**
