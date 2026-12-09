@@ -126,6 +126,7 @@ Feature:
 * SEO WRITING can publish a post with an operation key: a repeated request never makes a second post, and the site can be asked what became of a key
 * SEO WRITING can update chosen parts of a published post: only when the post is still the version the change was made for, the rest of the post stays exactly as it was (scripts, forms and embeds included), a copy of the post before the change is kept for 90 days and the change can be undone
 * The same careful update for posts made in Elementor: only the named widgets change, new headings and texts take the look of the widgets already in the post, Elementor's styles and cache of the post are refreshed, and the change can be undone
+* The careful update can also change the title of the post and its SEO title and meta description (Yoast SEO, Rank Math), only while they are as SEO WRITING read them; the undo puts them back too
 
 = 1.16.0 (2026/12/04) =
 

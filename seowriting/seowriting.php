@@ -632,6 +632,8 @@ if (!class_exists('SEOWriting')) {
                         $rs = $this->patchElementor($post);
                     } elseif ($action === 'undo_elementor') {
                         $rs = $this->undoElementor($post);
+                    } elseif ($action === 'get_head') {
+                        $rs = $this->getHead($post);
                     } else {
                         $rs = [
                             'error' => 'Plugin does not support this feature'
@@ -2884,6 +2886,14 @@ if (!class_exists('SEOWriting')) {
             if ($new === $content) {
                 return $fail(['result' => 0, 'error' => 'bad_edits', 'reason' => 'no_change', 'index' => -1]);
             }
+            // the head (title, SEO title, description): only when head_json is given
+            $head = null;
+            if (isset($data['head_json'])) {
+                list($head, $error, $head_now) = $this->headPlan($data['head_json'], $post_id, $row);
+                if (!is_array($head)) {
+                    return $fail(($head_now !== '') ? ['result' => 0, 'error' => $error, 'current_head_sha256' => $head_now] : ['result' => 0, 'error' => $error]);
+                }
+            }
 
             $before = ['post_content' => $content, 'post_title' => $row['post_title'], 'post_excerpt' => $row['post_excerpt']];
             $after = hash('sha256', $new);
@@ -2894,16 +2904,29 @@ if (!class_exists('SEOWriting')) {
                 'title' => base64_encode($row['post_title']),
                 'excerpt' => base64_encode($row['post_excerpt']),
             ];
+            if (is_array($head)) {
+                $record['undo']['head'] = ['seo_before' => $head['seo_before']];
+                $record['head'] = ['seo' => $head['seo'], 'title' => $head['title'], 'seo_after' => $head['seo_after']];
+            }
             if (!$this->opWrite($key, $record)) {
                 return $fail(['result' => 0, 'error' => 'op_store_failed']);
             }
 
             @set_time_limit(120);
-            $want = ['post_content' => $new, 'post_title' => $row['post_title'], 'post_excerpt' => $row['post_excerpt']];
+            $want = ['post_content' => $new, 'post_title' => is_array($head) ? $head['title'] : $row['post_title'], 'post_excerpt' => $row['post_excerpt']];
+            if (is_array($head)) {
+                // the meta first: the save of the post that follows makes the SEO plugin read it again
+                $this->headWriteMeta($post_id, $head['seo_after']);
+            }
             $saved = $this->opSave($post_id, $want, false);
-            if (!is_array($saved) || !$this->opSame($saved, $want) || ($saved['post_status'] !== 'publish')) {
+            if (!is_array($saved) || !$this->opSame($saved, $want) || ($saved['post_status'] !== 'publish')
+                || (is_array($head) && !$this->headMetaIs($post_id, $head['seo_after']))) {
+                if (is_array($head)) {
+                    $this->headWriteMeta($post_id, $this->headMetaBefore($head['seo_before']));
+                }
                 $back = $this->opSave($post_id, $before, true);
-                $restored = is_array($back) && $this->opSame($back, $before);
+                $restored = is_array($back) && $this->opSame($back, $before)
+                    && (!is_array($head) || $this->headMetaIs($post_id, $this->headMetaBefore($head['seo_before'])));
                 return $fail(['result' => 0, 'error' => 'save_changed_other', 'restored' => $restored ? 1 : 0]);
             }
 
@@ -2917,6 +2940,9 @@ if (!class_exists('SEOWriting')) {
                 'url' => get_permalink($post_id),
                 'op' => 'done',
             ];
+            if (is_array($head)) {
+                $record['answer'] += $this->headDone($post_id);
+            }
             $this->opWrite($key, $record);
             return $record['answer'];
         }
@@ -2992,13 +3018,20 @@ if (!class_exists('SEOWriting')) {
                 $this->opWrite($key, $record);
                 return $record['answer'];
             };
-            if ($current === $before_sha) {
+            // a patch with a head: the title and the SEO meta it wrote go back too, only while they are what it wrote
+            $head = (isset($patch['head']) && is_array($patch['head'])) ? $patch['head'] : null;
+            $head_before = (is_array($head) && isset($patch['undo']['head']['seo_before']) && is_array($patch['undo']['head']['seo_before']))
+                ? $this->headMetaBefore($patch['undo']['head']['seo_before']) : [];
+            $head_after = (is_array($head) && isset($head['seo_after']) && is_array($head['seo_after'])) ? $head['seo_after'] : [];
+            if (($current === $before_sha)
+                && (!is_array($head) || (($row['post_title'] === $before['post_title']) && $this->headMetaIs($post_id, $head_before)))) {
                 // already as before (put back by someone else): nothing to write
                 return $done();
             }
             if (($current !== ($this->opStr($patch, 'after_sha256')))
-                || ($row['post_title'] !== $before['post_title'])
+                || ($row['post_title'] !== (is_array($head) ? $this->opStr($head, 'title') : $before['post_title']))
                 || ($row['post_excerpt'] !== $before['post_excerpt'])
+                || (is_array($head) && !$this->headMetaIs($post_id, $head_after))
             ) {
                 return $fail(['result' => 0, 'error' => 'changed_since', 'current_sha256' => $current]);
             }
@@ -3007,8 +3040,11 @@ if (!class_exists('SEOWriting')) {
             }
 
             @set_time_limit(120);
+            if (is_array($head)) {
+                $this->headWriteMeta($post_id, $head_before);
+            }
             $saved = $this->opSave($post_id, $before, true);
-            if (!is_array($saved) || !$this->opSame($saved, $before)) {
+            if (!is_array($saved) || !$this->opSame($saved, $before) || (is_array($head) && !$this->headMetaIs($post_id, $head_before))) {
                 return $fail(['result' => 0, 'error' => 'save_changed_other', 'restored' => 0]);
             }
             return $done();
@@ -3619,6 +3655,14 @@ if (!class_exists('SEOWriting')) {
             if (($new_tree === $tree) || ($new === $tree_raw)) {
                 return $fail(['result' => 0, 'error' => 'bad_ops', 'detail' => 'no_change']);
             }
+            // the head (title, SEO title, description): only when head_json is given
+            $head = null;
+            if (isset($data['head_json'])) {
+                list($head, $error, $head_now) = $this->headPlan($data['head_json'], $post_id, $row);
+                if (!is_array($head)) {
+                    return $fail(($head_now !== '') ? ['result' => 0, 'error' => $error, 'current_head_sha256' => $head_now] : ['result' => 0, 'error' => $error]);
+                }
+            }
 
             $content = $row['post_content'];
             $after = hash('sha256', $new);
@@ -3626,6 +3670,10 @@ if (!class_exists('SEOWriting')) {
             $record['after_sha256'] = $after;
             $record['content_before_sha256'] = hash('sha256', $content);
             $record['undo'] = ['data' => base64_encode($tree_raw), 'content' => base64_encode($content)];
+            if (is_array($head)) {
+                $record['undo']['head'] = ['title' => base64_encode($row['post_title']), 'seo_before' => $head['seo_before']];
+                $record['head'] = ['seo' => $head['seo'], 'title' => $head['title'], 'seo_after' => $head['seo_after']];
+            }
             if (!$this->opWrite($key, $record)) {
                 return $fail(['result' => 0, 'error' => 'op_store_failed']);
             }
@@ -3633,23 +3681,39 @@ if (!class_exists('SEOWriting')) {
             @set_time_limit(120);
             $broke = '';
             try {
+                if (is_array($head)) {
+                    $this->headWriteMeta($post_id, $head['seo_after']);
+                }
                 $this->elWrite($post_id, $new, null);
+                if (is_array($head) && ($head['title'] !== $row['post_title'])) {
+                    $this->headSetTitle($post_id, $head['title']);
+                }
             } catch (\Throwable $e) {
                 $broke = 'exception';
             }
             $saved = $this->opPostRow($post_id);
             $stored = $this->elData($post_id);
             $same = ($broke === '') && is_array($saved) && ($stored === $new) && ($saved['post_status'] === 'publish')
-                && ($saved['post_title'] === $row['post_title']) && ($saved['post_excerpt'] === $row['post_excerpt'])
-                && (get_post_meta($post_id, '_elementor_edit_mode', true) === 'builder');
+                && ($saved['post_title'] === (is_array($head) ? $head['title'] : $row['post_title'])) && ($saved['post_excerpt'] === $row['post_excerpt'])
+                && (get_post_meta($post_id, '_elementor_edit_mode', true) === 'builder')
+                && (!is_array($head) || $this->headMetaIs($post_id, $head['seo_after']));
             if (!$same) {
+                if (is_array($head)) {
+                    try {
+                        $this->headWriteMeta($post_id, $this->headMetaBefore($head['seo_before']));
+                        $this->headSetTitle($post_id, $row['post_title']);
+                    } catch (\Throwable $e) {
+                        // the check below tells
+                    }
+                }
                 try {
                     $this->elWrite($post_id, $tree_raw, $content);
                 } catch (\Throwable $e) {
                     // the check below tells
                 }
                 $back = $this->opPostRow($post_id);
-                $restored = is_array($back) && ($back['post_content'] === $content) && ($this->elData($post_id) === $tree_raw);
+                $restored = is_array($back) && ($back['post_content'] === $content) && ($this->elData($post_id) === $tree_raw)
+                    && (!is_array($head) || (($back['post_title'] === $row['post_title']) && $this->headMetaIs($post_id, $this->headMetaBefore($head['seo_before']))));
                 return $fail(['result' => 0, 'error' => 'save_changed_other', 'restored' => $restored ? 1 : 0]);
             }
 
@@ -3665,6 +3729,9 @@ if (!class_exists('SEOWriting')) {
                 'url' => get_permalink($post_id),
                 'op' => 'done',
             ];
+            if (is_array($head)) {
+                $record['answer'] += $this->headDone($post_id);
+            }
             $this->opWrite($key, $record);
             return $record['answer'];
         }
@@ -3742,13 +3809,22 @@ if (!class_exists('SEOWriting')) {
                 $this->opWrite($key, $record);
                 return $record['answer'];
             };
-            if (($current === $before_sha) && ($row['post_content'] === $content)) {
+            // a patch with a head: the title and the SEO meta it wrote go back too, only while they are what it wrote
+            $head = (isset($patch['head']) && is_array($patch['head'])) ? $patch['head'] : null;
+            $title_before = (is_array($head) && isset($patch['undo']['head']) && is_array($patch['undo']['head']))
+                ? (string)base64_decode($this->opStr($patch['undo']['head'], 'title'), true) : '';
+            $head_before = (is_array($head) && isset($patch['undo']['head']['seo_before']) && is_array($patch['undo']['head']['seo_before']))
+                ? $this->headMetaBefore($patch['undo']['head']['seo_before']) : [];
+            $head_after = (is_array($head) && isset($head['seo_after']) && is_array($head['seo_after'])) ? $head['seo_after'] : [];
+            if (($current === $before_sha) && ($row['post_content'] === $content)
+                && (!is_array($head) || (($row['post_title'] === $title_before) && $this->headMetaIs($post_id, $head_before)))) {
                 // already as before (put back by someone else): nothing to write
                 return $done();
             }
             if (($current !== $this->opStr($patch, 'after_sha256'))
                 || (hash('sha256', $row['post_content']) !== $this->opStr($patch, 'content_after_sha256'))
                 || (get_post_meta($post_id, '_elementor_edit_mode', true) !== 'builder')
+                || (is_array($head) && (($row['post_title'] !== $this->opStr($head, 'title')) || !$this->headMetaIs($post_id, $head_after)))
             ) {
                 return $fail(['result' => 0, 'error' => 'changed_since', 'current_sha256' => $current]);
             }
@@ -3758,15 +3834,275 @@ if (!class_exists('SEOWriting')) {
 
             @set_time_limit(120);
             try {
+                if (is_array($head)) {
+                    // the title first: elWrite() puts post_content back with the title the post has then
+                    $this->headWriteMeta($post_id, $head_before);
+                    $this->headSetTitle($post_id, $title_before);
+                }
                 $this->elWrite($post_id, $tree, $content);
             } catch (\Throwable $e) {
                 // the check below tells
             }
             $back = $this->opPostRow($post_id);
-            if (!is_array($back) || ($back['post_content'] !== $content) || ($this->elData($post_id) !== $tree)) {
+            if (!is_array($back) || ($back['post_content'] !== $content) || ($this->elData($post_id) !== $tree)
+                || (is_array($head) && (($back['post_title'] !== $title_before) || !$this->headMetaIs($post_id, $head_before)))) {
                 return $fail(['result' => 0, 'error' => 'save_changed_other', 'restored' => 0]);
             }
             return $done();
+        }
+
+        /**
+         * The head of a post (1.17.0, for the autoblog: "title, description and beginning by the data of Google"): the title of
+         * the post and, for the one SEO plugin that keeps them, its SEO title and meta description. Only Yoast SEO and Rank Math
+         * are known here; with neither of them, or with both active, the plugin does not know where the description lives and
+         * says so (seo ''). The old actions (post, update_post) keep writing the SEO fields their own way (PostMeta).
+         */
+        const HEAD_SEO = [
+            'yoast' => [['wordpress-seo/wp-seo.php', 'wordpress-seo-premium/wp-seo-premium.php'], '_yoast_wpseo_title', '_yoast_wpseo_metadesc'],
+            'rank_math' => [['seo-by-rank-math/rank-math.php'], 'rank_math_title', 'rank_math_description'],
+        ];
+        const HEAD_TITLE_MAX = 600; // bytes of a new title at most
+        const HEAD_SEO_MAX = 1000; // bytes of a new SEO title or description at most
+
+        /**
+         * The known SEO plugins that are active: [the one that keeps the head ('' - none or more than one), all active]
+         * @return array{0: string, 1: list<string>}
+         */
+        private function headSeoPlugin()
+        {
+            if (!function_exists('is_plugin_active')) {
+                include_once ABSPATH . 'wp-admin/includes/plugin.php';
+            }
+            $active = [];
+            foreach (self::HEAD_SEO as $name => $plugin) {
+                foreach ($plugin[0] as $file) {
+                    if (is_plugin_active($file)) {
+                        $active[] = $name;
+                        break;
+                    }
+                }
+            }
+            return [(count($active) === 1) ? $active[0] : '', $active];
+        }
+
+        /**
+         * The meta keys of the SEO title and the description of an SEO plugin: [title key, description key]
+         * @param string $seo
+         * @return array{0: string, 1: string}
+         */
+        private function headKeys($seo)
+        {
+            return isset(self::HEAD_SEO[$seo]) ? [self::HEAD_SEO[$seo][1], self::HEAD_SEO[$seo][2]] : ['', ''];
+        }
+
+        /**
+         * One meta value of a post as it is stored now ('' when there is none), read past the cache
+         * @param int $post_id
+         * @param string $key
+         * @return string
+         */
+        private function headMeta($post_id, $key)
+        {
+            wp_cache_delete($post_id, 'post_meta');
+            $v = get_post_meta($post_id, $key, true);
+            return is_scalar($v) ? (string)$v : '';
+        }
+
+        /**
+         * The head of a post now
+         * @param int $post_id
+         * @param array<string, string> $row opPostRow()
+         * @return array{title: string, seo: string, seo_plugins: list<string>, seo_title: string, seo_description: string}
+         */
+        private function headRead($post_id, $row)
+        {
+            list($seo, $active) = $this->headSeoPlugin();
+            list($kt, $kd) = $this->headKeys($seo);
+            return [
+                'title' => $row['post_title'],
+                'seo' => $seo,
+                'seo_plugins' => $active,
+                'seo_title' => ($seo === '') ? '' : $this->headMeta($post_id, $kt),
+                'seo_description' => ($seo === '') ? '' : $this->headMeta($post_id, $kd),
+            ];
+        }
+
+        /**
+         * The fingerprint of a head: the site sends it back with head_json, the edit goes only while the head is still this one
+         * @param array{title: string, seo: string, seo_title: string, seo_description: string} $head
+         * @return string
+         */
+        private function headSha($head)
+        {
+            return hash('sha256', (string)wp_json_encode([$head['title'], $head['seo'], $head['seo_title'], $head['seo_description']],
+                JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        }
+
+        /**
+         * Webhook action "get_head": the title of a post, the SEO plugin that keeps its SEO title and description (seo '' -
+         * not known: none of Yoast SEO and Rank Math, or both; seo_plugins says which are active), those two values ('' -
+         * not set: the plugin makes them from its template) and head_sha256 for head_json. Read only.
+         * @param array<mixed> $data
+         * @return array<string, mixed>
+         */
+        private function getHead($data)
+        {
+            $post_id = (isset($data['post_id']) && is_numeric($data['post_id'])) ? (int)$data['post_id'] : 0;
+            $row = ($post_id > 0) ? $this->opPostRow($post_id) : null;
+            if (!is_array($row) || !in_array($row['post_type'], $this->getPostTypes(), true)
+                || in_array($row['post_status'], ['trash', 'auto-draft', 'inherit'], true)) {
+                return ['result' => 0, 'error' => 'post_not_found'];
+            }
+            $head = $this->headRead($post_id, $row);
+            return [
+                'result' => 1,
+                'post_id' => $post_id,
+                'post_status' => $row['post_status'],
+                'title' => $head['title'],
+                'seo' => $head['seo'],
+                'seo_plugins' => $head['seo_plugins'],
+                'seo_title' => $head['seo_title'],
+                'seo_description' => $head['seo_description'],
+                'head_sha256' => $this->headSha($head),
+            ];
+        }
+
+        /**
+         * Is a new value of the head plain text the site may write? One line, no tags, no spaces at the ends, not empty
+         * @param mixed $value
+         * @param int $max bytes
+         * @return bool
+         */
+        private function headTextOk($value, $max)
+        {
+            return is_string($value) && ($value !== '') && (strlen($value) <= $max) && (trim($value) === $value)
+                && !preg_match('/[<>\x00-\x1F\x7F]/', $value) && (preg_match('//u', $value) === 1);
+        }
+
+        /**
+         * The field head_json of patch_post / patch_elementor: {"was_sha256": <head_sha256 of get_head>, "title": <new title>
+         * or null, "seo_title": <new SEO title> or null, "seo_description": <new description> or null}; null - keep.
+         * [plan, '', ''] or [null, error, the head_sha256 of now when it differs]
+         * @param mixed $json
+         * @param int $post_id
+         * @param array<string, string> $row opPostRow()
+         * @return array{0: array{seo: string, title: string, seo_after: array<string, string>, seo_before: array<string, array{e: int, v: string}>}|null, 1: string, 2: string}
+         */
+        private function headPlan($json, $post_id, $row)
+        {
+            $plan = is_string($json) ? json_decode($json, true) : null;
+            if (!is_array($plan) || !isset($plan['was_sha256']) || !is_string($plan['was_sha256']) || !preg_match('/^[0-9a-f]{64}$/', $plan['was_sha256'])) {
+                return [null, 'bad_head', ''];
+            }
+            $now = $this->headRead($post_id, $row);
+            $sha = $this->headSha($now);
+            if ($sha !== $plan['was_sha256']) {
+                return [null, 'head_mismatch', $sha];
+            }
+            $title = isset($plan['title']) ? $plan['title'] : null;
+            if (!is_null($title) && !$this->headTextOk($title, self::HEAD_TITLE_MAX)) {
+                return [null, 'bad_head', ''];
+            }
+            $seo_after = [];
+            $seo_before = [];
+            list($kt, $kd) = $this->headKeys($now['seo']);
+            foreach (['seo_title' => $kt, 'seo_description' => $kd] as $field => $key) {
+                $value = isset($plan[$field]) ? $plan[$field] : null;
+                if (is_null($value)) {
+                    continue;
+                }
+                if ($now['seo'] === '') {
+                    return [null, 'no_seo_plugin', ''];
+                }
+                if (!$this->headTextOk($value, self::HEAD_SEO_MAX)) {
+                    return [null, 'bad_head', ''];
+                }
+                $seo_after[$key] = is_string($value) ? $value : '';
+                $seo_before[$key] = ['e' => metadata_exists('post', $post_id, $key) ? 1 : 0, 'v' => $now[$field]];
+            }
+            if (is_null($title) && (count($seo_after) === 0)) {
+                return [null, 'bad_head', ''];
+            }
+            return [[
+                'seo' => $now['seo'],
+                'title' => is_string($title) ? $title : $row['post_title'],
+                'seo_after' => $seo_after,
+                'seo_before' => $seo_before,
+            ], '', ''];
+        }
+
+        /**
+         * Writes SEO meta values exactly as given: [key => value]; a value null deletes the key
+         * @param int $post_id
+         * @param array<string, string|null> $values
+         * @return void
+         */
+        private function headWriteMeta($post_id, $values)
+        {
+            foreach ($values as $key => $value) {
+                if (is_null($value)) {
+                    delete_post_meta($post_id, $key);
+                } else {
+                    update_post_meta($post_id, $key, wp_slash($value));
+                }
+            }
+            wp_cache_delete($post_id, 'post_meta');
+        }
+
+        /**
+         * The copy "before" of the SEO meta as headWriteMeta() takes it (a key that was not there is deleted again)
+         * @param array<mixed> $before [key => {e, v}]
+         * @return array<string, string|null>
+         */
+        private function headMetaBefore($before)
+        {
+            $out = [];
+            foreach ($before as $key => $was) {
+                $out[(string)$key] = (is_array($was) && !empty($was['e'])) ? $this->opStr($was, 'v') : null;
+            }
+            return $out;
+        }
+
+        /**
+         * Are the SEO meta values of a post exactly these? (null and '' - no value)
+         * @param int $post_id
+         * @param array<mixed> $values [key => value or null]
+         * @return bool
+         */
+        private function headMetaIs($post_id, $values)
+        {
+            foreach ($values as $key => $value) {
+                if ($this->headMeta($post_id, (string)$key) !== (is_scalar($value) ? (string)$value : '')) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * Sets only the title of a post (the Elementor actions: their tree and post_content are written by elWrite()), with
+         * the cleaning filters off as every save of these actions
+         * @param int $post_id
+         * @param string $title
+         * @return void
+         */
+        private function headSetTitle($post_id, $title)
+        {
+            $this->withRawSave(function () use ($post_id, $title) {
+                return wp_update_post(wp_slash(['ID' => $post_id, 'post_title' => $title]), true);
+            });
+            clean_post_cache($post_id);
+        }
+
+        /**
+         * The answer fields of a done edit with a head: head 1 and the fingerprint of the head now
+         * @param int $post_id
+         * @return array{head: int, head_sha256: string}
+         */
+        private function headDone($post_id)
+        {
+            $row = $this->opPostRow($post_id);
+            return ['head' => 1, 'head_sha256' => is_array($row) ? $this->headSha($this->headRead($post_id, $row)) : ''];
         }
 
         /**
