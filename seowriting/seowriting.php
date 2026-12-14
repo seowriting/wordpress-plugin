@@ -634,6 +634,8 @@ if (!class_exists('SEOWriting')) {
                         $rs = $this->undoElementor($post);
                     } elseif ($action === 'get_head') {
                         $rs = $this->getHead($post);
+                    } elseif ($action === 'patch_head') {
+                        $rs = $this->patchHead($post);
                     } else {
                         $rs = [
                             'error' => 'Plugin does not support this feature'
@@ -2309,6 +2311,8 @@ if (!class_exists('SEOWriting')) {
         const OP_MAX_CONTENT = 2097152; // 2 MB of post_content at most: the copy "before" goes into the row
         const OP_MAX_EDITS = 50;
         const OP_MAX_PIECE = 524288;
+        // elements whose content a browser reads as text, not as HTML
+        const PATCH_TEXT_ELEMENTS = ['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext'];
 
         /**
          * A scalar field of a decoded row or answer as a string ('' when it is absent or not a scalar)
@@ -2588,6 +2592,18 @@ if (!class_exists('SEOWriting')) {
         }
 
         /**
+         * Two minutes for a save, where the host lets a script ask for them (a switched-off set_time_limit() is an error
+         * in PHP 8, and the key of the operation would stay "started")
+         * @return void
+         */
+        private function opTimeLimit()
+        {
+            if (function_exists('set_time_limit')) {
+                @set_time_limit(120);
+            }
+        }
+
+        /**
          * @param array<string, string> $row
          * @param array<string, string> $fields
          * @return bool
@@ -2622,7 +2638,7 @@ if (!class_exists('SEOWriting')) {
             $post = get_post($post_id);
             $editor = ($post instanceof WP_Post) ? $this->postEditor($post) : 'classic';
             if (!in_array($editor, ['blocks', 'classic'], true)) {
-                // Elementor and the other page builders show their own data, not post_content (Elementor: step D4)
+                // Elementor and the other page builders show their own data, not post_content (Elementor: patch_elementor)
                 return [null, 'page_builder', $editor];
             }
             if (strlen($row['post_content']) > self::OP_MAX_CONTENT) {
@@ -2632,60 +2648,279 @@ if (!class_exists('SEOWriting')) {
         }
 
         /**
-         * A new piece as tags (name, closing, attributes) and text, so that two forms of the same HTML compare equal:
-         * attribute order and quotes, "/>" and entities do not matter, a removed tag, attribute or word does
+         * The places of an HTML text where a new piece must not start or end: every tag, every comment and every element
+         * whose content is not HTML (script, style, textarea, iframe ...), each as [its first byte, the byte after its
+         * last one], in order. A piece put inside one of them is not read by a browser as the HTML that patchPieceClean()
+         * checked: inside a tag it is an attribute, inside a script it is code. Tags are read as a browser reads them (a
+         * ">" in a quoted attribute value does not end the tag). $open: the text ends inside a place that is not closed.
          * @param string $html
-         * @return array<int, string>
+         * @param bool $open
+         * @return array<int, array{0: int, 1: int}>
+         */
+        private function patchMarkupZones($html, &$open)
+        {
+            $open = false;
+            $zones = [];
+            $len = strlen($html);
+            $p = 0;
+            while ($p < $len) {
+                $lt = strpos($html, '<', $p);
+                if ($lt === false) {
+                    break;
+                }
+                if (substr($html, $lt, 4) === '<!--') {
+                    $close = strpos($html, '-->', $lt + 4);
+                    $end = ($close === false) ? $len : ($close + 3);
+                    $open = ($close === false);
+                    $zones[] = [$lt, $end];
+                    $p = $end;
+                    continue;
+                }
+                if (!preg_match('#\G<(?:(/?)([a-zA-Z][^ \t\n\r\f/>]*)|[!?/])#', $html, $m, 0, $lt)) {
+                    // a "<" of the text
+                    $p = $lt + 1;
+                    continue;
+                }
+                if (!isset($m[2])) {
+                    // <!doctype ...>, <?...>, </ ...>: to the first ">"
+                    $close = strpos($html, '>', $lt);
+                    $end = ($close === false) ? $len : ($close + 1);
+                    $open = ($close === false);
+                    $zones[] = [$lt, $end];
+                    $p = $end;
+                    continue;
+                }
+                $end = $this->patchTagEnd($html, $lt + strlen($m[0]));
+                $open = ($end < 0);
+                $end = $open ? $len : $end;
+                $name = strtolower($m[2]);
+                if (!$open && ($m[1] === '') && in_array($name, self::PATCH_TEXT_ELEMENTS, true)) {
+                    // the content of the element is text for a browser, to its closing tag
+                    $open = true;
+                    $from = $end;
+                    $end = $len;
+                    while (($name !== 'plaintext') && (($at = stripos($html, '</' . $name, $from)) !== false)) {
+                        $after = $at + 2 + strlen($name);
+                        if (($after >= $len) || (strpos(" \t\n\r\f/>", $html[$after]) !== false)) {
+                            $stop = $this->patchTagEnd($html, $after);
+                            $open = ($stop < 0);
+                            $end = $open ? $len : $stop;
+                            break;
+                        }
+                        $from = $after;
+                    }
+                }
+                $zones[] = [$lt, $end];
+                $p = $end;
+            }
+            return $zones;
+        }
+
+        /**
+         * The byte after the ">" that ends a tag, read from $q (a place after the name of the tag) as a browser reads
+         * attributes: a quoted value runs to its closing quote, whatever is inside. -1 when the tag does not end.
+         * @param string $html
+         * @param int $q
+         * @return int
+         */
+        private function patchTagEnd($html, $q)
+        {
+            $ws = " \t\n\r\f";
+            $len = strlen($html);
+            while ($q < $len) {
+                $q += strspn($html, $ws . '/', $q);
+                if ($q >= $len) {
+                    break;
+                }
+                if ($html[$q] === '>') {
+                    return $q + 1;
+                }
+                // the name of an attribute (a "=" that opens it belongs to the name)
+                $q += 1 + strcspn($html, $ws . '/>=', $q + 1);
+                $q += strspn($html, $ws, $q);
+                if (($q < $len) && ($html[$q] === '=')) {
+                    $q++;
+                    $q += strspn($html, $ws, $q);
+                    if ($q >= $len) {
+                        break;
+                    }
+                    if (($html[$q] === '"') || ($html[$q] === "'")) {
+                        $close = strpos($html, $html[$q], $q + 1);
+                        if ($close === false) {
+                            break;
+                        }
+                        $q = $close + 1;
+                    } else {
+                        $q += strcspn($html, $ws . '>', $q);
+                    }
+                }
+            }
+            return -1;
+        }
+
+        /**
+         * One tag of a new piece, read strictly from its "<" at $lt: <name attribute="value" attribute='value'
+         * attribute=value attribute> or </name>, a space between attributes, no attribute twice, no "<" or ">" inside.
+         * Such a tag is read the same way by every browser and by the cleaning of WordPress. [token, the byte after the
+         * tag] or null when the tag is not of this form.
+         * @param string $html
+         * @param int $lt
+         * @return array{0: string, 1: int}|null
+         */
+        private function patchStrictTag($html, $lt)
+        {
+            $ws = " \t\n\r\f";
+            $letters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+            $len = strlen($html);
+            $q = $lt + 1;
+            $closing = (($q < $len) && ($html[$q] === '/'));
+            if ($closing) {
+                $q++;
+            }
+            $n = strspn($html, $letters . '0123456789-', $q);
+            if (($n === 0) || (strspn($html, $letters, $q, 1) !== 1)) {
+                return null;
+            }
+            $name = strtolower(substr($html, $q, $n));
+            $q += $n;
+            $attrs = [];
+            while (true) {
+                $space = strspn($html, $ws, $q);
+                $q += $space;
+                if ($q >= $len) {
+                    return null;
+                }
+                if ($html[$q] === '>') {
+                    $q++;
+                    break;
+                }
+                if (!$closing && (substr($html, $q, 2) === '/>')) {
+                    $q += 2;
+                    break;
+                }
+                if ($closing || ($space === 0)) {
+                    return null;
+                }
+                $n = strspn($html, $letters . '0123456789_:.-', $q);
+                if (($n === 0) || (strspn($html, $letters . '_:', $q, 1) !== 1)) {
+                    return null;
+                }
+                $attr = strtolower(substr($html, $q, $n));
+                $q += $n;
+                if (isset($attrs[$attr])) {
+                    return null;
+                }
+                $value = '';
+                $r = $q + strspn($html, $ws, $q);
+                if (($r < $len) && ($html[$r] === '=')) {
+                    $r++;
+                    $r += strspn($html, $ws, $r);
+                    if ($r >= $len) {
+                        return null;
+                    }
+                    if (($html[$r] === '"') || ($html[$r] === "'")) {
+                        $close = strpos($html, $html[$r], $r + 1);
+                        if ($close === false) {
+                            return null;
+                        }
+                        $value = substr($html, $r + 1, $close - $r - 1);
+                        if (strpbrk($value, '<>') !== false) {
+                            return null;
+                        }
+                        $r = $close + 1;
+                    } else {
+                        $n = strcspn($html, $ws . '"\'=<>`', $r);
+                        if (($n === 0) || ($r + $n >= $len) || (strpos($ws . '>', $html[$r + $n]) === false)) {
+                            return null;
+                        }
+                        $value = substr($html, $r, $n);
+                        $r += $n;
+                    }
+                    $q = $r;
+                }
+                $attrs[$attr] = html_entity_decode($value, ENT_QUOTES, 'UTF-8');
+            }
+            ksort($attrs);
+            return ['t' . ($closing ? '/' : '') . $name . ' ' . (string)wp_json_encode($attrs), $q];
+        }
+
+        /**
+         * A new piece as tags (name, closing, attributes) and text, so that two forms of the same HTML compare equal:
+         * attribute order and quotes, "/>" and entities do not matter, a removed tag, attribute or word does.
+         * Every "<" that can open a tag must open a tag of the strict form (patchStrictTag()) or a comment <!-- ... -->:
+         * null when one does not - such a piece could be read in one way by the cleaning of WordPress and in another by
+         * a browser, so it is not written.
+         * @param string $html
+         * @return array<int, string>|null
          */
         private function patchTokens($html)
         {
-            $parts = preg_split('#(<!--.*?-->|<[^>]*>)#s', $html, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY);
-            if (!is_array($parts)) {
-                return ['x' . $html];
-            }
             $out = [];
             $text = '';
-            foreach ($parts as $part) {
-                $part = (string)$part;
-                if ($part[0] !== '<') {
-                    $text .= html_entity_decode($part, ENT_QUOTES, 'UTF-8');
+            $len = strlen($html);
+            $p = 0;
+            while ($p < $len) {
+                $lt = strpos($html, '<', $p);
+                if ($lt === false) {
+                    $text .= substr($html, $p);
+                    break;
+                }
+                if (($lt + 1 >= $len) || (strspn($html, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ/!?', $lt + 1, 1) !== 1)) {
+                    // a "<" of the text
+                    $text .= substr($html, $p, $lt + 1 - $p);
+                    $p = $lt + 1;
                     continue;
                 }
+                $text .= substr($html, $p, $lt - $p);
+                if (substr($html, $lt, 4) === '<!--') {
+                    $close = strpos($html, '-->', $lt + 4);
+                    $inner = ($close === false) ? '' : substr($html, $lt + 4, $close - $lt - 4);
+                    // <!--> and <!---> are whole comments for a browser, "--!>" ends one too
+                    if (($close === false) || (substr($html, $lt + 4, 1) === '>') || (substr($html, $lt + 4, 2) === '->') || (strpos($inner, '--!>') !== false)) {
+                        return null;
+                    }
+                    $token = 'c' . trim($inner);
+                    $next = $close + 3;
+                } else {
+                    $tag = $this->patchStrictTag($html, $lt);
+                    if (!is_array($tag)) {
+                        return null;
+                    }
+                    $token = $tag[0];
+                    $next = $tag[1];
+                }
                 if ($text !== '') {
-                    $out[] = 's' . $text;
+                    $out[] = 's' . html_entity_decode($text, ENT_QUOTES, 'UTF-8');
                     $text = '';
                 }
-                if (strpos($part, '<!--') === 0) {
-                    $out[] = 'c' . trim(substr($part, 4, -3));
-                } elseif (preg_match('#^<\s*(/?)\s*([a-zA-Z][a-zA-Z0-9-]*)(.*?)/?\s*>$#s', $part, $m)) {
-                    $attrs = [];
-                    foreach (wp_kses_hair($m[3], wp_allowed_protocols()) as $name => $attr) {
-                        $attrs[strtolower((string)$name)] = html_entity_decode($this->opStr($attr, 'value'), ENT_QUOTES, 'UTF-8');
-                    }
-                    ksort($attrs);
-                    $out[] = 't' . $m[1] . strtolower($m[2]) . ' ' . (string)wp_json_encode($attrs);
-                } else {
-                    $out[] = 'x' . $part;
-                }
+                $out[] = $token;
+                $p = $next;
             }
             if ($text !== '') {
-                $out[] = 's' . $text;
+                $out[] = 's' . html_entity_decode($text, ENT_QUOTES, 'UTF-8');
             }
             return $out;
         }
 
         /**
          * A new piece is written only when the cleaning of update_post would remove nothing from it: no script or style,
-         * no tag, attribute or protocol WordPress does not allow in posts, no iframe but YouTube / Vimeo
+         * no tag, attribute or protocol WordPress does not allow in posts, no iframe but YouTube / Vimeo. And only when
+         * it is read one way by everyone: strict tags (patchTokens()), every tag, comment and text element closed
          * @param string $html
          * @return bool
          */
         private function patchPieceClean($html)
         {
+            $tokens = $this->patchTokens($html);
+            $open = false;
+            $this->patchMarkupZones($html, $open);
+            if (!is_array($tokens) || $open) {
+                return false;
+            }
             $raw = preg_replace('#<(script|style)\b[^>]*>.*?</\1\s*>#is', '', $html);
             $clean = wp_kses(is_string($raw) ? $raw : '', $this->updateAllowedHtml());
             $clean = $this->removeForeignIframes($clean);
-            return ($clean === $html) || ($this->patchTokens($clean) === $this->patchTokens($html));
+            return ($clean === $html) || ($this->patchTokens($clean) === $tokens);
         }
 
         /**
@@ -2699,9 +2934,10 @@ if (!class_exists('SEOWriting')) {
                 return true;
             }
             foreach ($tags[0] as $tag) {
-                if (preg_match_all('#\s(src|srcset)\s*=\s*(["\'])(.*?)\2#is', $tag, $attrs, PREG_SET_ORDER)) {
+                if (preg_match_all('#\s(src|srcset)\s*=\s*(?:(["\'])(.*?)\2|([^\s"\'>]+))#is', $tag, $attrs, PREG_SET_ORDER)) {
                     foreach ($attrs as $attr) {
-                        $urls = (strtolower($attr[1]) === 'srcset') ? preg_split('#\s*,\s*#', trim($attr[3])) : [$attr[3]];
+                        $value = isset($attr[4]) ? $attr[4] : (isset($attr[3]) ? $attr[3] : '');
+                        $urls = (strtolower($attr[1]) === 'srcset') ? preg_split('#\s*,\s*#', trim($value)) : [$value];
                         foreach (is_array($urls) ? $urls : [] as $item) {
                             $url = preg_replace('#\s.*$#s', '', trim((string)$item));
                             if (is_string($url) && ($url !== '') && !$this->isLocalImage(html_entity_decode($url, ENT_QUOTES, 'UTF-8'))) {
@@ -2715,7 +2951,7 @@ if (!class_exists('SEOWriting')) {
         }
 
         /**
-         * The edits of a patch: a JSON list of {at, cut, put} on the bytes of the current post_content (step D2).
+         * The edits of a patch: a JSON list of {at, cut, put} on the bytes of the current post_content.
          * Returns [edits sorted by "at" descending, ''] or [[], error, index of the edit]
          * @param string $json
          * @param string $content
@@ -2728,6 +2964,13 @@ if (!class_exists('SEOWriting')) {
                 return [[], 'bad_edits', -1];
             }
             $len = strlen($content);
+            $open = false;
+            $zones = $this->patchMarkupZones($content, $open);
+            if ($open && (count($zones) > 0)) {
+                // the post ends inside a tag, a comment or a script that is not closed: a piece put at the very end is inside it too
+                $last = count($zones) - 1;
+                $zones[$last] = [$zones[$last][0], $len + 1];
+            }
             $edits = [];
             foreach ($list as $i => $e) {
                 if (!is_array($e) || !isset($e['at'], $e['cut'], $e['put']) || !is_int($e['at']) || !is_int($e['cut']) || !is_string($e['put'])) {
@@ -2744,6 +2987,16 @@ if (!class_exists('SEOWriting')) {
                 // a cut inside a UTF-8 character
                 foreach ([$at, $at + $cut] as $p) {
                     if (($p < $len) && ((ord($content[$p]) & 0xC0) === 0x80)) {
+                        return [[], 'bad_edits', $i];
+                    }
+                }
+                // a cut inside a tag, a comment or the text of a script: the new piece would be read there as an attribute
+                // or as code, not as the HTML that was checked
+                foreach ($zones as $zone) {
+                    if ($zone[0] >= $at + $cut) {
+                        break;
+                    }
+                    if ((($at > $zone[0]) && ($at < $zone[1])) || (($at + $cut > $zone[0]) && ($at + $cut < $zone[1]))) {
                         return [[], 'bad_edits', $i];
                     }
                 }
@@ -2795,10 +3048,10 @@ if (!class_exists('SEOWriting')) {
             }
 
             $marked = 0;
-            $marker = function ($post_id, $post, $update) use ($key, &$marked) {
-                if (($marked === 0) && !$update && ($post instanceof WP_Post) && ($post->post_type !== 'attachment')
-                    && ($post->post_type !== 'revision')
-                ) {
+            // the type of the post publishPost() makes: a menu item or another post a site adds by itself is not marked
+            $type = (isset($data['post_type']) && is_scalar($data['post_type'])) ? (string)$data['post_type'] : 'post';
+            $marker = function ($post_id, $post, $update) use ($key, $type, &$marked) {
+                if (($marked === 0) && !$update && ($post instanceof WP_Post) && ($post->post_type === $type)) {
                     $marked = (int)$post_id;
                     add_post_meta($marked, self::OP_POST_META, $key);
                 }
@@ -2912,7 +3165,7 @@ if (!class_exists('SEOWriting')) {
                 return $fail(['result' => 0, 'error' => 'op_store_failed']);
             }
 
-            @set_time_limit(120);
+            $this->opTimeLimit();
             $want = ['post_content' => $new, 'post_title' => is_array($head) ? $head['title'] : $row['post_title'], 'post_excerpt' => $row['post_excerpt']];
             if (is_array($head)) {
                 // the meta first: the save of the post that follows makes the SEO plugin read it again
@@ -2975,6 +3228,15 @@ if (!class_exists('SEOWriting')) {
             };
 
             $patch = $this->opRead($of);
+            if (is_array($patch) && isset($patch['a']) && ($patch['a'] === 'patch_head')) {
+                // the undo of an edit of the head alone: its own function, the rest of this one is for patch_post
+                $answer = $this->undoHead($key, $of, $patch);
+                $record['post_id'] = $this->opInt($patch, 'post_id');
+                $record['s'] = ($this->opInt($answer, 'result') === 1) ? 'done' : 'failed';
+                $record['answer'] = $answer;
+                $this->opWrite($key, $record);
+                return $answer;
+            }
             if (!is_array($patch) || !isset($patch['a']) || ($patch['a'] !== 'patch_post')) {
                 return $fail(['result' => 0, 'error' => 'op_not_found']);
             }
@@ -3039,7 +3301,7 @@ if (!class_exists('SEOWriting')) {
                 return $fail(['result' => 0, 'error' => 'not_published']);
             }
 
-            @set_time_limit(120);
+            $this->opTimeLimit();
             if (is_array($head)) {
                 $this->headWriteMeta($post_id, $head_before);
             }
@@ -3102,7 +3364,7 @@ if (!class_exists('SEOWriting')) {
         }
 
         /**
-         * Elementor (1.17.0, milestone 4 step D4): get_elementor, patch_elementor, undo_elementor. A post made in Elementor
+         * Elementor (1.17.0): get_elementor, patch_elementor, undo_elementor. A post made in Elementor
          * shows the tree of _elementor_data, not post_content, so the careful edit of patch_post cannot change it. These
          * actions work on the tree: the sha256 of the exact string of _elementor_data is the version, the edits name
          * elements by their ids. The keys live in the rows of the operations above (get_op answers them too), the copy
@@ -3678,7 +3940,7 @@ if (!class_exists('SEOWriting')) {
                 return $fail(['result' => 0, 'error' => 'op_store_failed']);
             }
 
-            @set_time_limit(120);
+            $this->opTimeLimit();
             $broke = '';
             try {
                 if (is_array($head)) {
@@ -3832,7 +4094,7 @@ if (!class_exists('SEOWriting')) {
                 return $fail(['result' => 0, 'error' => 'not_published']);
             }
 
-            @set_time_limit(120);
+            $this->opTimeLimit();
             try {
                 if (is_array($head)) {
                     // the title first: elWrite() puts post_content back with the title the post has then
@@ -3852,7 +4114,7 @@ if (!class_exists('SEOWriting')) {
         }
 
         /**
-         * The head of a post (1.17.0, for the autoblog: "title, description and beginning by the data of Google"): the title of
+         * The head of a post (1.17.0): the title of
          * the post and, for the one SEO plugin that keeps them, its SEO title and meta description. Only Yoast SEO and Rank Math
          * are known here; with neither of them, or with both active, the plugin does not know where the description lives and
          * says so (seo ''). The old actions (post, update_post) keep writing the SEO fields their own way (PostMeta).
@@ -3964,6 +4226,8 @@ if (!class_exists('SEOWriting')) {
                 'seo_title' => $head['seo_title'],
                 'seo_description' => $head['seo_description'],
                 'head_sha256' => $this->headSha($head),
+                // this plugin has the action patch_head (the head alone, without a change of the text)
+                'head_only' => 1,
             ];
         }
 
@@ -4103,6 +4367,242 @@ if (!class_exists('SEOWriting')) {
         {
             $row = $this->opPostRow($post_id);
             return ['head' => 1, 'head_sha256' => is_array($row) ? $this->headSha($this->headRead($post_id, $row)) : ''];
+        }
+
+        /**
+         * The text a visitor of a post reads, as the careful edits fingerprint it: the string of _elementor_data for a
+         * post made in Elementor, post_content for every other post
+         * @param int $post_id
+         * @param array<string, string> $row opPostRow()
+         * @return string
+         */
+        private function headText($post_id, $row)
+        {
+            if (get_post_meta($post_id, '_elementor_edit_mode', true) === 'builder') {
+                $tree = $this->elData($post_id);
+                if (is_string($tree) && ($tree !== '')) {
+                    return $tree;
+                }
+            }
+            return $row['post_content'];
+        }
+
+        /**
+         * Writes SEO meta values and the title of a post and saves the post with the text it has, so the SEO plugin and
+         * the page cache of the site read the head again. True when the stored head is exactly the given one and nothing
+         * else of the post changed: post_content, the tree of Elementor, the excerpt, the status.
+         * @param int $post_id
+         * @param array<string, string> $row opPostRow() before the write
+         * @param string $title
+         * @param array<string, string|null> $meta
+         * @return bool
+         */
+        private function headOnlyWrite($post_id, $row, $title, $meta)
+        {
+            $tree = $this->elData($post_id);
+            try {
+                $this->headWriteMeta($post_id, $meta);
+                $this->headSetTitle($post_id, $title);
+            } catch (\Throwable $e) {
+                return false;
+            }
+            $saved = $this->opPostRow($post_id);
+            return is_array($saved) && ($saved['post_title'] === $title) && ($saved['post_content'] === $row['post_content'])
+                && ($saved['post_excerpt'] === $row['post_excerpt']) && ($saved['post_status'] === $row['post_status'])
+                && ($this->elData($post_id) === $tree) && $this->headMetaIs($post_id, $meta);
+        }
+
+        /**
+         * Puts a post back after a failed headOnlyWrite(): the SEO meta, the title, and the text and the tree of
+         * Elementor byte for byte if a filter of the site changed them on the save. True when all of it is as before.
+         * @param int $post_id
+         * @param array<string, string> $row opPostRow() before the write
+         * @param string|null $tree elData() before the write
+         * @param array<string, string|null> $meta the SEO meta before the write
+         * @return bool
+         */
+        private function headOnlyRestore($post_id, $row, $tree, $meta)
+        {
+            global $wpdb;
+            $before = ['post_content' => $row['post_content'], 'post_title' => $row['post_title'], 'post_excerpt' => $row['post_excerpt']];
+            try {
+                $this->headWriteMeta($post_id, $meta);
+                $this->opSave($post_id, $before, true);
+                if (is_string($tree) && ($this->elData($post_id) !== $tree)) {
+                    $wpdb->update($wpdb->postmeta, ['meta_value' => $tree], ['post_id' => $post_id, 'meta_key' => self::EL_DATA_META]);
+                    wp_cache_delete($post_id, 'post_meta');
+                }
+            } catch (\Throwable $e) {
+                // the check below tells
+            }
+            $back = $this->opPostRow($post_id);
+            return is_array($back) && $this->opSame($back, $before) && ($this->elData($post_id) === $tree) && $this->headMetaIs($post_id, $meta);
+        }
+
+        /**
+         * Webhook action "patch_head": changes only the head of a published post - its title and, with Yoast SEO or Rank
+         * Math, its SEO title and meta description (head_json, as patch_post takes it) - and not one byte of its text.
+         * For a post whose text cannot be edited part by part (columns of Elementor, another page builder) and for a
+         * change that needs no new text. base_sha256 is the sha256 of the text the change was made for (headText()): a
+         * post that changed since is not touched. The copy "before" of the title and the meta goes into the row of the
+         * key first; undo_patch puts it back.
+         * @param array<mixed> $data
+         * @return array<string, mixed>
+         */
+        private function patchHead($data)
+        {
+            $key = $this->opKey($data);
+            if ($key === '') {
+                return ['result' => 0, 'error' => 'bad_key'];
+            }
+            $this->opCleanUp();
+            $post_id = (isset($data['post_id']) && is_numeric($data['post_id'])) ? (int)$data['post_id'] : 0;
+            $record = ['t' => time(), 's' => 'started', 'a' => 'patch_head', 'since' => time(), 'post_id' => $post_id];
+            if (!$this->opClaim($key, $record)) {
+                $old = $this->opRead($key);
+                return is_array($old) ? $this->opRepeat($old, 'patch_head') : ['result' => 0, 'error' => 'op_store_failed'];
+            }
+            $fail = function ($answer) use ($key, &$record) {
+                $record['s'] = 'failed';
+                $record['answer'] = $answer;
+                if (!isset($answer['restored']) || ($answer['restored'] === 1)) {
+                    // the post is as before: no copy to keep (a failed restore keeps it for a person)
+                    unset($record['undo']);
+                }
+                $this->opWrite($key, $record);
+                return $answer;
+            };
+
+            $base = strtolower($this->changesParam($data, 'base_sha256'));
+            if (!preg_match('/^[0-9a-f]{64}$/', $base) || !isset($data['head_json'])) {
+                return $fail(['result' => 0, 'error' => 'bad_request']);
+            }
+            // a published post without a password, made in any editor: its text is not touched
+            $row = ($post_id > 0) ? $this->opPostRow($post_id) : null;
+            if (!is_array($row) || !in_array($row['post_type'], $this->getPostTypes(), true)) {
+                return $fail(['result' => 0, 'error' => 'post_not_found']);
+            }
+            if ($row['post_status'] !== 'publish') {
+                return $fail(['result' => 0, 'error' => 'not_published']);
+            }
+            if ($row['post_password'] !== '') {
+                return $fail(['result' => 0, 'error' => 'password']);
+            }
+            $current = hash('sha256', $this->headText($post_id, $row));
+            if ($current !== $base) {
+                return $fail(['result' => 0, 'error' => 'version_mismatch', 'current_sha256' => $current]);
+            }
+            list($head, $error, $head_now) = $this->headPlan($data['head_json'], $post_id, $row);
+            if (!is_array($head)) {
+                return $fail(($head_now !== '') ? ['result' => 0, 'error' => $error, 'current_head_sha256' => $head_now] : ['result' => 0, 'error' => $error]);
+            }
+            $before = $this->headMetaBefore($head['seo_before']);
+            if (($head['title'] === $row['post_title']) && $this->headMetaIs($post_id, $head['seo_after'])) {
+                return $fail(['result' => 0, 'error' => 'bad_head', 'reason' => 'no_change']);
+            }
+
+            $record['before_sha256'] = $current;
+            $record['after_sha256'] = $current;
+            $record['undo'] = [
+                'title' => base64_encode($row['post_title']),
+                'head' => ['seo_before' => $head['seo_before']],
+            ];
+            $record['head'] = ['seo' => $head['seo'], 'title' => $head['title'], 'seo_after' => $head['seo_after']];
+            if (!$this->opWrite($key, $record)) {
+                return $fail(['result' => 0, 'error' => 'op_store_failed']);
+            }
+
+            $this->opTimeLimit();
+            $tree = $this->elData($post_id);
+            if (!$this->headOnlyWrite($post_id, $row, $head['title'], $head['seo_after'])) {
+                $restored = $this->headOnlyRestore($post_id, $row, $tree, $before);
+                return $fail(['result' => 0, 'error' => 'save_changed_other', 'restored' => $restored ? 1 : 0]);
+            }
+
+            $saved = $this->opPostRow($post_id);
+            $record['s'] = 'done';
+            $record['answer'] = [
+                'result' => 1,
+                'post_id' => $post_id,
+                'before_sha256' => $current,
+                'after_sha256' => $current,
+                'modified_gmt' => is_array($saved) ? $saved['post_modified_gmt'] : '',
+                'url' => get_permalink($post_id),
+                'op' => 'done',
+            ];
+            $record['answer'] += $this->headDone($post_id);
+            $this->opWrite($key, $record);
+            return $record['answer'];
+        }
+
+        /**
+         * The undo of a done patch_head (undo_patch with undo_of = its key): the title and the SEO meta go back to the
+         * copy "before", only while they are exactly what that patch wrote. The text of the post is not read for this and
+         * not touched. The answer of the undo; undoPatch() writes it into the row of the key $key.
+         * @param string $key
+         * @param string $of
+         * @param array<string, mixed> $patch the row of the patch_head
+         * @return array<string, mixed>
+         */
+        private function undoHead($key, $of, $patch)
+        {
+            $this->opTouch($of);
+            $state = $this->opStr($patch, 's');
+            if ($state === 'expired') {
+                return ['result' => 0, 'error' => 'undo_expired'];
+            }
+            $head = (isset($patch['head']) && is_array($patch['head'])) ? $patch['head'] : null;
+            $undo = (isset($patch['undo']) && is_array($patch['undo'])) ? $patch['undo'] : null;
+            if (($state !== 'done') || !is_array($head) || !is_array($undo) || !isset($undo['title'], $undo['head']) || !is_array($undo['head'])
+                || !isset($undo['head']['seo_before'], $head['seo_after']) || !is_array($undo['head']['seo_before']) || !is_array($head['seo_after'])
+            ) {
+                return ['result' => 0, 'error' => 'op_not_done'];
+            }
+            if (!empty($patch['undone_by'])) {
+                return ['result' => 0, 'error' => 'already_undone', 'undone_by' => $this->opStr($patch, 'undone_by')];
+            }
+            $post_id = $this->opInt($patch, 'post_id');
+            $title_before = (string)base64_decode($this->opStr($undo, 'title'), true);
+            $meta_before = $this->headMetaBefore($undo['head']['seo_before']);
+            $meta_after = [];
+            foreach ($head['seo_after'] as $k => $v) {
+                $meta_after[(string)$k] = is_scalar($v) ? (string)$v : '';
+            }
+            $row = $this->opPostRow($post_id);
+            if (!is_array($row) || in_array($row['post_status'], ['trash', 'auto-draft', 'inherit'], true)) {
+                return ['result' => 0, 'error' => 'post_not_found'];
+            }
+            $done = function () use ($key, $of, $patch, $post_id) {
+                $patch['undone_by'] = $key;
+                $this->opWrite($of, $patch);
+                return [
+                    'result' => 1,
+                    'post_id' => $post_id,
+                    'after_sha256' => $this->opStr($patch, 'before_sha256'),
+                    'url' => get_permalink($post_id),
+                    'op' => 'done',
+                ];
+            };
+            if (($row['post_title'] === $title_before) && $this->headMetaIs($post_id, $meta_before)) {
+                // already as before (put back by someone else): nothing to write
+                return $done();
+            }
+            if (($row['post_title'] !== $this->opStr($head, 'title')) || !$this->headMetaIs($post_id, $meta_after)) {
+                $now = $this->headRead($post_id, $row);
+                return ['result' => 0, 'error' => 'changed_since', 'current_head_sha256' => $this->headSha($now)];
+            }
+            if ($row['post_status'] !== 'publish') {
+                return ['result' => 0, 'error' => 'not_published'];
+            }
+
+            $this->opTimeLimit();
+            $tree = $this->elData($post_id);
+            if (!$this->headOnlyWrite($post_id, $row, $title_before, $meta_before)) {
+                // the text back as it was a moment ago if the save changed it; the head stays for a person to look at
+                $this->headOnlyRestore($post_id, $row, $tree, $meta_after);
+                return ['result' => 0, 'error' => 'save_changed_other', 'restored' => 0];
+            }
+            return $done();
         }
 
         /**

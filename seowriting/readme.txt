@@ -119,14 +119,14 @@ Article generation and semantic indexing for internal linking take place in the 
 
 == Changelog ==
 
-= 1.17.0 (2026/12/??) =
+= 1.17.0 (2026/12/14) =
 
 Feature:
 
-* SEO WRITING can publish a post with an operation key: a repeated request never makes a second post, and the site can be asked what became of a key
-* SEO WRITING can update chosen parts of a published post: only when the post is still the version the change was made for, the rest of the post stays exactly as it was (scripts, forms and embeds included), a copy of the post before the change is kept for 90 days and the change can be undone
-* The same careful update for posts made in Elementor: only the named widgets change, new headings and texts take the look of the widgets already in the post, Elementor's styles and cache of the post are refreshed, and the change can be undone
-* The careful update can also change the title of the post and its SEO title and meta description (Yoast SEO, Rank Math), only while they are as SEO WRITING read them; the undo puts them back too
+* SEO WRITING can publish a post only once for one request, even if the request comes twice
+* SEO WRITING can update a part of a published post and keep the rest exactly as it was. It works only if the post did not change since SEO WRITING read it. A copy of the post before the update is kept for 90 days, and the update can be undone
+* The same careful update works for posts made with Elementor
+* SEO WRITING can also change the post title, the SEO title and the meta description (Yoast SEO, Rank Math), with the text or without it. Undo puts them back
 
 = 1.16.0 (2026/12/04) =
 
