@@ -119,7 +119,7 @@ Article generation and semantic indexing for internal linking take place in the 
 
 == Changelog ==
 
-= 1.17.0 (2026/12/14) =
+= 1.17.0 (2026/12/19) =
 
 Feature:
 
