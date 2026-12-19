@@ -496,7 +496,21 @@ if (!class_exists('SEOWriting')) {
                         'version' => $this->version,
                     ];
 
-                    if ($action === 'post') {
+                    // Only signed requests reach this map. Older builds do not
+                    // recognise these actions after a downgrade during an edit.
+                    $verified = [
+                        'safe_patch_post' => 'patch_post',
+                        'safe_patch_head' => 'patch_head',
+                        'safe_patch_elementor' => 'patch_elementor',
+                        'safe_undo_patch' => 'undo_patch',
+                        'safe_undo_elementor' => 'undo_elementor',
+                    ];
+                    if (isset($verified[$action])) {
+                        $action = $verified[$action];
+                    }
+                    if ($action === 'get_edit_support') {
+                        $rs = ['result' => 1] + $this->editSupport();
+                    } elseif ($action === 'post') {
                         $rs = $this->withImportKses(function () use ($settings, $post) {
                             return $this->publishPost($settings['user_id'], $post);
                         });
@@ -540,6 +554,9 @@ if (!class_exists('SEOWriting')) {
                         ];
                     } elseif ($action === 'get_changes') {
                         $rs = $this->getChanges($post);
+                        if (!empty($rs['result'])) {
+                            $rs += $this->editSupport();
+                        }
                     } elseif ($action === 'get_post_slug') {
                         $rs = [
                             'result' => 1,
@@ -620,22 +637,24 @@ if (!class_exists('SEOWriting')) {
                         ];
                     } elseif ($action === 'publish_once') {
                         $rs = $this->publishOnce($settings, $post);
+                    } elseif ($action === 'patch_link') {
+                        $rs = $this->lockedEdit('patchLink', $post);
                     } elseif ($action === 'patch_post') {
-                        $rs = $this->patchPost($post);
+                        $rs = $this->lockedEdit('patchPost', $post);
                     } elseif ($action === 'undo_patch') {
-                        $rs = $this->undoPatch($post);
+                        $rs = $this->lockedEdit('undoPatch', $post);
                     } elseif ($action === 'get_op') {
                         $rs = $this->getOp($post);
                     } elseif ($action === 'get_elementor') {
                         $rs = $this->getElementor($post);
                     } elseif ($action === 'patch_elementor') {
-                        $rs = $this->patchElementor($post);
+                        $rs = $this->lockedEdit('patchElementor', $post);
                     } elseif ($action === 'undo_elementor') {
-                        $rs = $this->undoElementor($post);
+                        $rs = $this->lockedEdit('undoElementor', $post);
                     } elseif ($action === 'get_head') {
                         $rs = $this->getHead($post);
                     } elseif ($action === 'patch_head') {
-                        $rs = $this->patchHead($post);
+                        $rs = $this->lockedEdit('patchHead', $post);
                     } else {
                         $rs = [
                             'error' => 'Plugin does not support this feature'
@@ -1277,8 +1296,7 @@ if (!class_exists('SEOWriting')) {
                 $ids = array_map('intval', explode(',', sanitize_text_field($data['category'])));
                 foreach ($ids as $id) {
                     $term = get_term($id);
-                    if (!is_wp_error($term) && $term) {
-                        /** @phpstan-ignore-next-line */
+                    if ($term instanceof \WP_Term) {
                         $taxonomy_name = $term->taxonomy;
                         if (!isset($new_post['tax_input'])) {
                             $new_post['tax_input'] = [];
@@ -2507,7 +2525,7 @@ if (!class_exists('SEOWriting')) {
         {
             global $wpdb;
             $row = $wpdb->get_row($wpdb->prepare(
-                "SELECT ID, post_type, post_status, post_password, post_title, post_excerpt, post_content, post_modified_gmt"
+                "SELECT ID, post_type, post_status, post_password, post_title, post_excerpt, post_content, post_modified_gmt, post_name"
                 . " FROM {$wpdb->posts} WHERE ID = %d",
                 $post_id
             ), ARRAY_A);
@@ -3073,6 +3091,227 @@ if (!class_exists('SEOWriting')) {
             return $record['answer'];
         }
 
+        /** @return array<string, int|string> */
+        private function editSupport()
+        {
+            $ready = $this->canLockEdit() ? 1 : 0;
+            return ['safe_protocol' => 2, 'safe_patch' => $ready, 'safe_link' => $ready,
+                'safe_actions' => 1, 'build' => '1170-sw-20261216-2'];
+        }
+
+        /** @return bool */
+        private function canLockEdit()
+        {
+            global $wpdb;
+            $engines = $wpdb->get_var($wpdb->prepare(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()
+                 AND table_name IN (%s,%s,%s) AND engine='InnoDB'", $wpdb->posts, $wpdb->postmeta, $wpdb->options));
+            return (int)$engines === 3 && (string)$wpdb->get_var('SELECT @@session.autocommit') === '1';
+        }
+
+        /**
+         * Called with both posts and their metadata locked. No HTTP lookups.
+         * @param int $source
+         * @param array{id:int,url:string,source_url:string,title:string,sha256:string,words:string} $guard
+         * @return bool
+         */
+        private function linkCurrent($source, $guard)
+        {
+            foreach ([$source => 'source_url', $guard['id'] => 'url'] as $post => $key) {
+                wp_cache_delete($post, 'posts');
+                wp_cache_delete($post, 'post_meta');
+                $row = $this->opPostRow($post);
+                if (!$row || $row['post_type'] !== 'post' || $row['post_status'] !== 'publish'
+                    || $row['post_password'] !== '' || get_post_meta($post, '_elementor_edit_mode', true) === 'builder'
+                    || get_permalink($post) !== $guard[$key]) return false;
+                if ($key === 'url' && ($row['post_title'] !== $guard['title']
+                    || hash('sha256', $row['post_content']) !== $guard['sha256'])) return false;
+            }
+            return true;
+        }
+
+        /**
+         * Only webhook dispatch calls this wrapper. Never join a caller's transaction.
+         * @param 'patchLink'|'patchPost'|'patchHead'|'patchElementor'|'undoPatch'|'undoElementor' $method
+         * @param array<string,string> $data
+         * @return array<string,mixed>
+         */
+        private function lockedEdit($method, $data)
+        {
+            global $wpdb;
+            $no = ['result' => 0, 'error' => 'edit_lock_unavailable'];
+            $undo = strpos($method, 'undo') === 0;
+            if ($undo) {
+                $of = $this->opKey($data, 'undo_of');
+                $old = $of !== '' ? $this->opRead($of) : null;
+                // Preserve legacy receipts for inspection. They cannot prove
+                // that the owner left the excerpt, slug and SEO untouched.
+                if (is_array($old) && ($old['s'] ?? '') === 'done' && !isset($old['original_head'])) {
+                    return ['result' => 0, 'error' => 'legacy_review_required'];
+                }
+                $id = is_array($old) ? $this->opInt($old, 'post_id') : 0;
+            } else {
+                $id = (int)($data['post_id'] ?? 0);
+            }
+            if ($id <= 0 || !$this->canLockEdit()) {
+                return $no;
+            }
+            if (!$undo && (!isset($data['expected_head']) || !isset($data['expected_after']))) {
+                return ['result' => 0, 'error' => 'edit_proof_required'];
+            }
+            $link = $method === 'patchLink';
+            $ids = [$id];
+            $changed = ['result'=>0, 'error'=>'link_changed'];
+            if ($link) {
+                if (!is_string($data['link_guard'] ?? null) || isset($data['head_json'])) return $changed;
+                $guard = json_decode($data['link_guard'], true);
+                if (!is_array($guard) || !is_int($guard['id'] ?? null) || $guard['id'] <= 0 || $guard['id'] === $id) return $changed;
+                foreach (['url','title','sha256','source_url','words'] as $key) {
+                    if (!is_string($guard[$key] ?? null) || trim($guard[$key]) === '') return $changed;
+                }
+                /** @var array{id:int,url:string,source_url:string,title:string,sha256:string,words:string} $guard */
+                if ($guard['url'] === $guard['source_url'] || !parse_url($guard['url'], PHP_URL_HOST)
+                    || parse_url($guard['url'], PHP_URL_HOST) !== parse_url($guard['source_url'], PHP_URL_HOST)
+                    || strpbrk($guard['words'], '<>') !== false) return $changed;
+                $ids[] = $guard['id'];
+                sort($ids, SORT_NUMERIC);
+            }
+            // SET TRANSACTION applies only to the next transaction and fails inside an
+            // existing one. Never START there: that would commit the caller's changes.
+            $previous = $wpdb->suppress_errors(true);
+            try {
+                $ready = $wpdb->query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ') !== false;
+            } finally {
+                $wpdb->suppress_errors($previous);
+            }
+            if (!$ready || false === $wpdb->query('START TRANSACTION')) {
+                return $no;
+            }
+            $finished = false;
+            try {
+                $mark = 'sw_edit_' . bin2hex(random_bytes(10));
+                if (false === $wpdb->query('SAVEPOINT ' . $mark)) return $no;
+                // Lock in the same order for A -> B and B -> A.
+                foreach ($ids as $locked) {
+                    if ((int)$wpdb->get_var($wpdb->prepare("SELECT ID FROM {$wpdb->posts} WHERE ID=%d FOR UPDATE", $locked)) !== $locked
+                        || false === $wpdb->query($wpdb->prepare("SELECT meta_id FROM {$wpdb->postmeta} WHERE post_id=%d FOR UPDATE", $locked))) {
+                        return $link ? $changed : $no;
+                    }
+                }
+                if ($link && !$this->linkCurrent($id, $guard)) return $changed;
+                clean_post_cache($id);
+                wp_cache_delete($id, 'post_meta');
+                $row = $this->opPostRow($id);
+                if (!$row) return $no;
+                $before = $this->headRead($id, $row);
+                if ($undo && !$this->opRead($this->opKey($data))) {
+                    $old=$this->opRead($of);
+                    if (!isset($old['saved_head']) || $old['saved_head']!==$this->headSha($before)
+                        || $row['post_status']!=='publish' || $row['post_password']!==''
+                        || ($old['saved_slug']??'')!==($row['post_name']??'')
+                        || ($old['saved_excerpt']??'')!==hash('sha256',$row['post_excerpt'])) {
+                        return ['result'=>0,'error'=>'changed_since'];
+                    }
+                }
+                if (!$undo) {
+                    if ($data['expected_head'] !== $this->headSha($before)) {
+                        $old = $this->opRead($this->opKey($data));
+                        if (!$old) return ['result'=>0,'error'=>'head_mismatch'];
+                    }
+                    if (!preg_match('/^[a-f0-9]{64}$/D', $data['expected_after'])) return $no;
+                }
+                // A key represents a particular operation, never proof of today's content.
+                $payload = array_intersect_key($data, array_flip(['post_id','undo_of','base_sha256',
+                    'expected_after','expected_head','link_guard','edits_json','ops_json','head_json']));
+                ksort($payload);
+                $fingerprint = hash('sha256', $method . wp_json_encode($payload));
+                // Record the intended head before calling WordPress, even if a hook
+                // commits early. Only a completed transaction adds request_sha.
+                $target = $before;
+                if (!$undo && isset($data['head_json'])) {
+                    $fields = json_decode($data['head_json'], true);
+                    if (!is_array($fields)) return ['result'=>0,'error'=>'bad_head'];
+                    foreach (['title','seo_title','seo_description'] as $field) {
+                        if (!isset($fields[$field])) continue;
+                        if (!is_string($fields[$field])) return ['result'=>0,'error'=>'bad_head'];
+                        $target[$field] = $fields[$field];
+                    }
+                }
+                $data['_edit_guard'] = ['original_head'=>$this->headSha($before),
+                    'saved_head'=>$undo ? ($old['original_head']??'') : $this->headSha($target),
+                    'saved_slug'=>$row['post_name']??'', 'saved_excerpt'=>hash('sha256',$row['post_excerpt'])];
+                $answer = $link ? $this->patchPost($data) : $this->$method($data);
+                if ($link && !empty($answer['result']) && !$this->linkCurrent($id, $guard)) {
+                    $answer = $changed;
+                }
+                // WordPress hooks may commit, roll back, or lose the connection. A
+                // missing savepoint means the caller must reconcile the actual result.
+                $previous = $wpdb->suppress_errors(true);
+                try {
+                    $intact = $wpdb->query('RELEASE SAVEPOINT ' . $mark) !== false;
+                } finally {
+                    $wpdb->suppress_errors($previous);
+                }
+                if (!$intact) return ['result'=>0,'error'=>'edit_transaction_lost'];
+                if (empty($answer['result'])) return $answer;
+                $record = $this->opRead($this->opKey($data));
+                if (!$record || $record['s'] !== 'done' || $this->opInt($answer, 'post_id') !== $id
+                    || (!$undo && $answer['after_sha256'] !== $data['expected_after'])) {
+                    return ['result'=>0,'error'=>'edit_not_proven'];
+                }
+                if (!empty($answer['repeat'])) {
+                    if (($record['request_sha'] ?? '') !== $fingerprint
+                        || ($record['saved_head'] ?? '') !== $this->headSha($before)
+                        || hash('sha256',$this->headText($id,$row)) !== $answer['after_sha256']
+                        || $row['post_status'] !== 'publish' || $row['post_password'] !== ''
+                        || ($record['saved_slug'] ?? '') !== ($row['post_name'] ?? '')
+                        || ($record['saved_excerpt'] ?? '') !== hash('sha256',$row['post_excerpt'])) {
+                        return ['result'=>0,'error'=>'edit_replay_conflict'];
+                    }
+                } else {
+                    $actual = $this->opPostRow($id);
+                    wp_cache_delete($id, 'post_meta');
+                    if (!$actual || $actual['post_status'] !== 'publish' || $actual['post_password'] !== ''
+                        || ($actual['post_name'] ?? '') !== ($row['post_name'] ?? '')
+                        || $actual['post_type'] !== $row['post_type'] || $actual['post_excerpt'] !== $row['post_excerpt']
+                        || hash('sha256', $this->headText($id, $actual)) !== $answer['after_sha256']) {
+                        return ['result'=>0,'error'=>'edit_not_proven'];
+                    }
+                    if ($link) {
+                        $wrap = '<a href="' . htmlspecialchars($guard['url'], ENT_QUOTES | ENT_HTML5, 'UTF-8')
+                            . '">' . $guard['words'] . '</a>';
+                        if (substr_count($actual['post_content'], $wrap) !== 1
+                            || str_replace($wrap, $guard['words'], $actual['post_content']) !== $row['post_content']) {
+                            return $changed;
+                        }
+                    }
+                    $saved = $this->headSha($this->headRead($id,$actual));
+                    if ($saved !== ($undo ? ($old['original_head']??'') : $this->headSha($target))) {
+                        return ['result'=>0,'error'=>'unexpected_head'];
+                    }
+                    $record['request_sha'] = $fingerprint;
+                    $record['original_head'] = $this->headSha($before);
+                    $record['saved_head'] = $saved;
+                    $record['saved_slug'] = $actual['post_name'] ?? '';
+                    $record['saved_excerpt'] = hash('sha256',$actual['post_excerpt']);
+                    if (!$this->opWrite($this->opKey($data),$record)) return $no;
+                }
+                if (false === $wpdb->query('COMMIT')) {
+                    return ['result'=>0,'error'=>'op_in_progress'];
+                }
+                $finished = true;
+                return $answer;
+            } finally {
+                if (!$finished) $wpdb->query('ROLLBACK');
+                if ($link) {
+                    wp_cache_delete($guard['id'], 'posts');
+                    wp_cache_delete($guard['id'], 'post_meta');
+                }
+                clean_post_cache($id);
+                wp_cache_delete($id, 'post_meta');
+            }
+        }
+
         /**
          * Webhook action "patch_post": changes only the given pieces of the post_content of a published post (blocks or
          * classic), when it is still the version the edits were made for (base_sha256 = sha256 of post_content).
@@ -3091,7 +3330,7 @@ if (!class_exists('SEOWriting')) {
             }
             $this->opCleanUp();
             $post_id = (isset($data['post_id']) && is_numeric($data['post_id'])) ? (int)$data['post_id'] : 0;
-            $record = ['t' => time(), 's' => 'started', 'a' => 'patch_post', 'since' => time(), 'post_id' => $post_id];
+            $record = ['t' => time(), 's' => 'started', 'a' => 'patch_post', 'since' => time(), 'post_id' => $post_id] + (is_array($data['_edit_guard'] ?? null) ? $data['_edit_guard'] : []);
             if (!$this->opClaim($key, $record)) {
                 $old = $this->opRead($key);
                 return is_array($old) ? $this->opRepeat($old, 'patch_post') : ['result' => 0, 'error' => 'op_store_failed'];
@@ -3150,6 +3389,9 @@ if (!class_exists('SEOWriting')) {
 
             $before = ['post_content' => $content, 'post_title' => $row['post_title'], 'post_excerpt' => $row['post_excerpt']];
             $after = hash('sha256', $new);
+            if (isset($data['expected_after']) && $data['expected_after'] !== $after) {
+                return $fail(['result'=>0,'error'=>'unexpected_result']);
+            }
             $record['before_sha256'] = $current;
             $record['after_sha256'] = $after;
             $record['undo'] = [
@@ -3215,7 +3457,7 @@ if (!class_exists('SEOWriting')) {
                 return ['result' => 0, 'error' => 'bad_key'];
             }
             $this->opCleanUp();
-            $record = ['t' => time(), 's' => 'started', 'a' => 'undo_patch', 'since' => time(), 'undo_of' => $of, 'post_id' => 0];
+            $record = ['t' => time(), 's' => 'started', 'a' => 'undo_patch', 'since' => time(), 'undo_of' => $of, 'post_id' => 0] + (is_array($data['_edit_guard'] ?? null) ? $data['_edit_guard'] : []);
             if (!$this->opClaim($key, $record)) {
                 $old = $this->opRead($key);
                 return is_array($old) ? $this->opRepeat($old, 'undo_patch') : ['result' => 0, 'error' => 'op_store_failed'];
@@ -3359,6 +3601,12 @@ if (!class_exists('SEOWriting')) {
                     $row = $this->opPostRow($op['post_id']);
                     $op['current_sha256'] = is_array($row) ? hash('sha256', $row['post_content']) : '';
                 }
+            }
+            if ($op['state'] === 'done' && $op['action'] !== 'publish_once' && !isset($record['request_sha'])) {
+                $op['manual_review'] = 1;
+            }
+            if ($op['state']==='done' && isset($record['original_head']) && !isset($record['request_sha'])) {
+                $op['answer']=['result'=>0,'error'=>'edit_transaction_lost'];
             }
             return ['result' => 1, 'op' => $op];
         }
@@ -3870,7 +4118,7 @@ if (!class_exists('SEOWriting')) {
             }
             $this->opCleanUp();
             $post_id = (isset($data['post_id']) && is_numeric($data['post_id'])) ? (int)$data['post_id'] : 0;
-            $record = ['t' => time(), 's' => 'started', 'a' => 'patch_elementor', 'since' => time(), 'post_id' => $post_id];
+            $record = ['t' => time(), 's' => 'started', 'a' => 'patch_elementor', 'since' => time(), 'post_id' => $post_id] + (is_array($data['_edit_guard'] ?? null) ? $data['_edit_guard'] : []);
             if (!$this->opClaim($key, $record)) {
                 $old = $this->opRead($key);
                 return is_array($old) ? $this->opRepeat($old, 'patch_elementor') : ['result' => 0, 'error' => 'op_store_failed'];
@@ -3928,6 +4176,9 @@ if (!class_exists('SEOWriting')) {
 
             $content = $row['post_content'];
             $after = hash('sha256', $new);
+            if (isset($data['expected_after']) && $data['expected_after'] !== $after) {
+                return $fail(['result'=>0,'error'=>'unexpected_result']);
+            }
             $record['before_sha256'] = $current;
             $record['after_sha256'] = $after;
             $record['content_before_sha256'] = hash('sha256', $content);
@@ -4013,7 +4264,7 @@ if (!class_exists('SEOWriting')) {
                 return ['result' => 0, 'error' => 'bad_key'];
             }
             $this->opCleanUp();
-            $record = ['t' => time(), 's' => 'started', 'a' => 'undo_elementor', 'since' => time(), 'undo_of' => $of, 'post_id' => 0];
+            $record = ['t' => time(), 's' => 'started', 'a' => 'undo_elementor', 'since' => time(), 'undo_of' => $of, 'post_id' => 0] + (is_array($data['_edit_guard'] ?? null) ? $data['_edit_guard'] : []);
             if (!$this->opClaim($key, $record)) {
                 $old = $this->opRead($key);
                 return is_array($old) ? $this->opRepeat($old, 'undo_elementor') : ['result' => 0, 'error' => 'op_store_failed'];
@@ -4228,6 +4479,11 @@ if (!class_exists('SEOWriting')) {
                 'head_sha256' => $this->headSha($head),
                 // this plugin has the action patch_head (the head alone, without a change of the text)
                 'head_only' => 1,
+                'safe_actions' => 1,
+                'safe_protocol' => 2,
+                'safe_link' => 1,
+                'safe_patch' => $this->canLockEdit() && $row['post_status'] === 'publish' && $row['post_password'] === '' ? 1 : 0,
+                'body_sha256' => hash('sha256', $this->headText($post_id, $row)),
             ];
         }
 
@@ -4457,7 +4713,7 @@ if (!class_exists('SEOWriting')) {
             }
             $this->opCleanUp();
             $post_id = (isset($data['post_id']) && is_numeric($data['post_id'])) ? (int)$data['post_id'] : 0;
-            $record = ['t' => time(), 's' => 'started', 'a' => 'patch_head', 'since' => time(), 'post_id' => $post_id];
+            $record = ['t' => time(), 's' => 'started', 'a' => 'patch_head', 'since' => time(), 'post_id' => $post_id] + (is_array($data['_edit_guard'] ?? null) ? $data['_edit_guard'] : []);
             if (!$this->opClaim($key, $record)) {
                 $old = $this->opRead($key);
                 return is_array($old) ? $this->opRepeat($old, 'patch_head') : ['result' => 0, 'error' => 'op_store_failed'];
@@ -4502,6 +4758,9 @@ if (!class_exists('SEOWriting')) {
             }
 
             $record['before_sha256'] = $current;
+            if (isset($data['expected_after']) && $data['expected_after'] !== $current) {
+                return $fail(['result'=>0,'error'=>'unexpected_result']);
+            }
             $record['after_sha256'] = $current;
             $record['undo'] = [
                 'title' => base64_encode($row['post_title']),
