@@ -8,7 +8,7 @@
  * @wordpress-plugin
  * Plugin Name:       SEO WRITING
  * Description:       Create articles for SEO and AI Search, add internal links with semantic search, and auto-publish or schedule posts on WordPress.
- * Version:           1.16.0
+ * Version:           1.17.0
  * Author:            SEO WRITING
  * Author URI:        https://seowriting.ai/?utm_source=wp_plugin
  * License:           GPL-2.0 or later
@@ -27,7 +27,7 @@ if (!class_exists('SEOWriting')) {
     {
         public $plugin_slug;
         public $plugin_path;
-        public $version = '1.16.0';
+        public $version = '1.17.0';
         /**
          * @var \SEOWriting\APIClient|null
          */
@@ -496,7 +496,21 @@ if (!class_exists('SEOWriting')) {
                         'version' => $this->version,
                     ];
 
-                    if ($action === 'post') {
+                    // Only signed requests reach this map. Older builds do not
+                    // recognise these actions after a downgrade during an edit.
+                    $verified = [
+                        'safe_patch_post' => 'patch_post',
+                        'safe_patch_head' => 'patch_head',
+                        'safe_patch_elementor' => 'patch_elementor',
+                        'safe_undo_patch' => 'undo_patch',
+                        'safe_undo_elementor' => 'undo_elementor',
+                    ];
+                    if (isset($verified[$action])) {
+                        $action = $verified[$action];
+                    }
+                    if ($action === 'get_edit_support') {
+                        $rs = ['result' => 1] + $this->editSupport();
+                    } elseif ($action === 'post') {
                         $rs = $this->withImportKses(function () use ($settings, $post) {
                             return $this->publishPost($settings['user_id'], $post);
                         });
@@ -540,6 +554,9 @@ if (!class_exists('SEOWriting')) {
                         ];
                     } elseif ($action === 'get_changes') {
                         $rs = $this->getChanges($post);
+                        if (!empty($rs['result'])) {
+                            $rs += $this->editSupport();
+                        }
                     } elseif ($action === 'get_post_slug') {
                         $rs = [
                             'result' => 1,
@@ -618,6 +635,26 @@ if (!class_exists('SEOWriting')) {
                                 ]
                             ]
                         ];
+                    } elseif ($action === 'publish_once') {
+                        $rs = $this->publishOnce($settings, $post);
+                    } elseif ($action === 'patch_link') {
+                        $rs = $this->lockedEdit('patchLink', $post);
+                    } elseif ($action === 'patch_post') {
+                        $rs = $this->lockedEdit('patchPost', $post);
+                    } elseif ($action === 'undo_patch') {
+                        $rs = $this->lockedEdit('undoPatch', $post);
+                    } elseif ($action === 'get_op') {
+                        $rs = $this->getOp($post);
+                    } elseif ($action === 'get_elementor') {
+                        $rs = $this->getElementor($post);
+                    } elseif ($action === 'patch_elementor') {
+                        $rs = $this->lockedEdit('patchElementor', $post);
+                    } elseif ($action === 'undo_elementor') {
+                        $rs = $this->lockedEdit('undoElementor', $post);
+                    } elseif ($action === 'get_head') {
+                        $rs = $this->getHead($post);
+                    } elseif ($action === 'patch_head') {
+                        $rs = $this->lockedEdit('patchHead', $post);
                     } else {
                         $rs = [
                             'error' => 'Plugin does not support this feature'
@@ -1259,8 +1296,7 @@ if (!class_exists('SEOWriting')) {
                 $ids = array_map('intval', explode(',', sanitize_text_field($data['category'])));
                 foreach ($ids as $id) {
                     $term = get_term($id);
-                    if (!is_wp_error($term) && $term) {
-                        /** @phpstan-ignore-next-line */
+                    if ($term instanceof \WP_Term) {
                         $taxonomy_name = $term->taxonomy;
                         if (!isset($new_post['tax_input'])) {
                             $new_post['tax_input'] = [];
@@ -2276,6 +2312,2556 @@ if (!class_exists('SEOWriting')) {
                 return 'blocks';
             }
             return 'classic';
+        }
+
+        /**
+         * Operations with a key (1.17.0): publish_once, patch_post, undo_patch, get_op. A key is run at most once: its row
+         * seowriting_op_<key> in the options table is taken by one INSERT IGNORE before anything is done, and a repeat of the
+         * key gets the answer of the first run. The rows are read and written with $wpdb only (not get_option(): no option
+         * cache, no autoload). The value is JSON that opens with {"t":<10 digits>,"s":"<state>" - the time the key was last
+         * used and its state - so the clean-up can select by them in SQL (opCleanUp()).
+         * The old actions (post, update_post, get_changes ...) do not use any of this.
+         */
+        const OP_PREFIX = 'seowriting_op_';
+        const OP_POST_META = '_seowriting_op';
+        const OP_KEEP_SECONDS = 7776000; // 90 days after the last use: then the copy "before" of an edit is erased
+        const OP_FORGET_SECONDS = 31536000; // a year after the last use: the row is deleted
+        const OP_MAX_CONTENT = 2097152; // 2 MB of post_content at most: the copy "before" goes into the row
+        const OP_MAX_EDITS = 50;
+        const OP_MAX_PIECE = 524288;
+        // elements whose content a browser reads as text, not as HTML
+        const PATCH_TEXT_ELEMENTS = ['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext'];
+
+        /**
+         * A scalar field of a decoded row or answer as a string ('' when it is absent or not a scalar)
+         * @param mixed $data
+         * @param string $key
+         * @return string
+         */
+        private function opStr($data, $key)
+        {
+            return (is_array($data) && isset($data[$key]) && is_scalar($data[$key])) ? (string)$data[$key] : '';
+        }
+
+        /**
+         * A numeric field of a decoded row or answer as an int (0 when it is absent or not a number)
+         * @param mixed $data
+         * @param string $key
+         * @return int
+         */
+        private function opInt($data, $key)
+        {
+            return (is_array($data) && isset($data[$key]) && is_numeric($data[$key])) ? (int)$data[$key] : 0;
+        }
+
+        /**
+         * The key of an operation from a request field: 8-64 characters A-Z a-z 0-9 _ -, '' when it is not one
+         * @param array<mixed> $data
+         * @param string $field
+         * @return string
+         */
+        private function opKey($data, $field = 'op_key')
+        {
+            $key = $this->changesParam($data, $field);
+            return preg_match('/^[A-Za-z0-9_-]{8,64}$/', $key) ? $key : '';
+        }
+
+        /**
+         * @param array<string, mixed> $record
+         * @return string
+         */
+        private function opJson($record)
+        {
+            $time = isset($record['t']) ? $this->opInt($record, 't') : time();
+            $state = isset($record['s']) ? $this->opStr($record, 's') : 'started';
+            unset($record['t'], $record['s']);
+            $rest = wp_json_encode($record, JSON_UNESCAPED_SLASHES);
+            if (!is_string($rest) || (strlen($rest) < 2)) {
+                $rest = '{}';
+            }
+            // fixed head: {"t":1765000000,"s":"done" - SUBSTRING(option_value, 6, 10) is the time, from 22 the state
+            return '{"t":' . sprintf('%010d', $time) . ',"s":' . wp_json_encode($state)
+                . (($rest === '{}') ? '}' : (',' . substr($rest, 1)));
+        }
+
+        /**
+         * The row of a key: null when there is none
+         * @param string $key
+         * @return array<string, mixed>|null
+         */
+        private function opRead($key)
+        {
+            global $wpdb;
+            $value = $wpdb->get_var($wpdb->prepare(
+                "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+                self::OP_PREFIX . $key
+            ));
+            if (!is_string($value)) {
+                return null;
+            }
+            $record = json_decode($value, true);
+            return is_array($record) ? $record : ['t' => 0, 's' => 'failed', 'a' => '', 'answer' => ['result' => 0, 'error' => 'op_broken']];
+        }
+
+        /**
+         * Takes a key: true only for the one request whose INSERT made the row
+         * @param string $key
+         * @param array<string, mixed> $record
+         * @return bool
+         */
+        private function opClaim($key, $record)
+        {
+            global $wpdb;
+            $rs = $wpdb->query($wpdb->prepare(
+                "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+                self::OP_PREFIX . $key,
+                $this->opJson($record)
+            ));
+            return $rs === 1;
+        }
+
+        /**
+         * @param string $key
+         * @param array<string, mixed> $record
+         * @return bool
+         */
+        private function opWrite($key, $record)
+        {
+            global $wpdb;
+            $record['t'] = time();
+            $rs = $wpdb->update($wpdb->options, ['option_value' => $this->opJson($record)], ['option_name' => self::OP_PREFIX . $key]);
+            return $rs !== false;
+        }
+
+        /**
+         * The key was used: its time is now (the rest of the row is not read or rewritten)
+         * @param string $key
+         * @return void
+         */
+        private function opTouch($key)
+        {
+            global $wpdb;
+            $wpdb->query($wpdb->prepare(
+                "UPDATE {$wpdb->options} SET option_value = CONCAT(%s, SUBSTRING(option_value, 16))"
+                . " WHERE option_name = %s AND option_value LIKE %s",
+                '{"t":' . sprintf('%010d', time()),
+                self::OP_PREFIX . $key,
+                $wpdb->esc_like('{"t":') . '%'
+            ));
+        }
+
+        /**
+         * At most 20 rows a call: 90 days after the last use a row keeps only its state "expired" (about 200 bytes, the copy
+         * "before" and the answer are erased); a year after it is deleted
+         * @return void
+         */
+        private function opCleanUp()
+        {
+            global $wpdb;
+            $like = $wpdb->esc_like(self::OP_PREFIX) . '%';
+            $now = time();
+            $wpdb->query($wpdb->prepare(
+                "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND SUBSTRING(option_value, 6, 10) < %s LIMIT 20",
+                $like,
+                sprintf('%010d', $now - self::OP_FORGET_SECONDS)
+            ));
+            $names = $wpdb->get_col($wpdb->prepare(
+                "SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s"
+                . " AND SUBSTRING(option_value, 6, 10) < %s AND SUBSTRING(option_value, 22, 7) <> 'expired' LIMIT 20",
+                $like,
+                sprintf('%010d', $now - self::OP_KEEP_SECONDS)
+            ));
+            if (!is_array($names)) {
+                return;
+            }
+            foreach ($names as $name) {
+                $name = is_scalar($name) ? (string)$name : '';
+                $key = substr($name, strlen(self::OP_PREFIX));
+                $record = $this->opRead($key);
+                if (!is_array($record)) {
+                    continue;
+                }
+                $tomb = [
+                    't' => $this->opInt($record, 't'),
+                    's' => 'expired',
+                    'a' => isset($record['a']) ? $record['a'] : '',
+                    'was' => isset($record['s']) ? $record['s'] : '',
+                    'post_id' => $this->opInt($record, 'post_id'),
+                ];
+                // the time stays the old one: the row is deleted a year after its last use
+                $wpdb->update($wpdb->options, ['option_value' => $this->opJson($tomb)], ['option_name' => $name]);
+            }
+        }
+
+        /**
+         * The answer to a key that already has a row
+         * @param array<string, mixed> $record
+         * @param string $action
+         * @return array<string, mixed>
+         */
+        private function opRepeat($record, $action)
+        {
+            $state = $this->opStr($record, 's');
+            if (!isset($record['a']) || ($record['a'] !== $action)) {
+                return ['result' => 0, 'error' => 'bad_key', 'reason' => 'key_of_other_action'];
+            }
+            if ($state === 'started') {
+                return ['result' => 0, 'error' => 'op_in_progress', 'since' => $this->opInt($record, 'since')];
+            }
+            if ($state === 'expired') {
+                return ['result' => 0, 'error' => 'op_expired'];
+            }
+            $answer = (isset($record['answer']) && is_array($record['answer'])) ? $record['answer'] : ['result' => 0, 'error' => 'op_broken'];
+            $answer['repeat'] = 1;
+            return $answer;
+        }
+
+        /**
+         * A post as it is stored, read past every cache
+         * @param int $post_id
+         * @return array<string, string>|null
+         */
+        private function opPostRow($post_id)
+        {
+            global $wpdb;
+            $row = $wpdb->get_row($wpdb->prepare(
+                "SELECT ID, post_type, post_status, post_password, post_title, post_excerpt, post_content, post_modified_gmt, post_name"
+                . " FROM {$wpdb->posts} WHERE ID = %d",
+                $post_id
+            ), ARRAY_A);
+            if (!is_array($row)) {
+                return null;
+            }
+            $out = [];
+            foreach ($row as $k => $v) {
+                $out[(string)$k] = is_scalar($v) ? (string)$v : '';
+            }
+            return $out;
+        }
+
+        /**
+         * Runs $callback with the WordPress filters that clean the fields of a post on saving taken off, and puts back exactly
+         * the ones that were there. Saved without a logged-in user, the whole post_content goes through KSES: the scripts,
+         * forms and embeds the owner put into an old post would be cut. Only for patchPost() and undoPatch(), after every new
+         * piece was checked (patchPieceClean()).
+         * @template T
+         * @param callable(): T $callback
+         * @return T
+         */
+        private function withRawSave($callback)
+        {
+            global $wp_filter;
+            $hooks = ['title_save_pre', 'content_save_pre', 'excerpt_save_pre', 'content_filtered_save_pre'];
+            // the hooks as they are (WP_Hook objects since WordPress 4.7, arrays before): put back whole after the save, so
+            // the callbacks come back in their own order, not added again at the end of their priority
+            $saved = [];
+            foreach ($hooks as $hook) {
+                $saved[$hook] = (is_array($wp_filter) && isset($wp_filter[$hook]))
+                    ? (is_object($wp_filter[$hook]) ? clone $wp_filter[$hook] : $wp_filter[$hook])
+                    : null;
+                foreach (['wp_filter_kses', 'wp_filter_post_kses', 'wp_targeted_link_rel', 'wp_filter_global_styles_post'] as $fn) {
+                    $priority = has_filter($hook, $fn);
+                    if (is_int($priority)) {
+                        remove_filter($hook, $fn, $priority);
+                    }
+                }
+            }
+            try {
+                return $callback();
+            } finally {
+                foreach ($saved as $hook => $value) {
+                    if (is_null($value)) {
+                        unset($wp_filter[$hook]);
+                    } else {
+                        $wp_filter[$hook] = $value;
+                    }
+                }
+            }
+        }
+
+        /**
+         * Writes the content, title and excerpt of a post as they are given, byte for byte, and reads back what was stored.
+         * First as an ordinary update (hooks, revision, caches of the site); when the stored content differs and $force is
+         * set, straight into the posts table (the restore of the copy "before").
+         * @param int $post_id
+         * @param array<string, string> $fields post_content, post_title, post_excerpt
+         * @param bool $force
+         * @return array<string, string>|null the stored row
+         */
+        private function opSave($post_id, $fields, $force)
+        {
+            global $wpdb;
+            $update = [
+                'ID' => $post_id,
+                'post_content' => $fields['post_content'],
+                'post_title' => $fields['post_title'],
+                'post_excerpt' => $fields['post_excerpt'],
+            ];
+            $this->withRawSave(function () use ($update) {
+                return wp_update_post(wp_slash($update), true);
+            });
+            $row = $this->opPostRow($post_id);
+            if ($force && (!is_array($row) || !$this->opSame($row, $fields))) {
+                $wpdb->update($wpdb->posts, $fields, ['ID' => $post_id]);
+                clean_post_cache($post_id);
+                $row = $this->opPostRow($post_id);
+            }
+            return $row;
+        }
+
+        /**
+         * Two minutes for a save, where the host lets a script ask for them (a switched-off set_time_limit() is an error
+         * in PHP 8, and the key of the operation would stay "started")
+         * @return void
+         */
+        private function opTimeLimit()
+        {
+            if (function_exists('set_time_limit')) {
+                @set_time_limit(120);
+            }
+        }
+
+        /**
+         * @param array<string, string> $row
+         * @param array<string, string> $fields
+         * @return bool
+         */
+        private function opSame($row, $fields)
+        {
+            foreach ($fields as $k => $v) {
+                if (!isset($row[$k]) || ($row[$k] !== $v)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * A post that may be patched: [row, ''] or [null, error]
+         * @param int $post_id
+         * @return array{0: array<string, string>|null, 1: string, 2: string}
+         */
+        private function opPatchablePost($post_id)
+        {
+            $row = ($post_id > 0) ? $this->opPostRow($post_id) : null;
+            if (!is_array($row) || !in_array($row['post_type'], $this->getPostTypes(), true)) {
+                return [null, 'post_not_found', ''];
+            }
+            if ($row['post_status'] !== 'publish') {
+                return [null, 'not_published', ''];
+            }
+            if ($row['post_password'] !== '') {
+                return [null, 'password', ''];
+            }
+            $post = get_post($post_id);
+            $editor = ($post instanceof WP_Post) ? $this->postEditor($post) : 'classic';
+            if (!in_array($editor, ['blocks', 'classic'], true)) {
+                // Elementor and the other page builders show their own data, not post_content (Elementor: patch_elementor)
+                return [null, 'page_builder', $editor];
+            }
+            if (strlen($row['post_content']) > self::OP_MAX_CONTENT) {
+                return [null, 'too_large', ''];
+            }
+            return [$row, '', ''];
+        }
+
+        /**
+         * The places of an HTML text where a new piece must not start or end: every tag, every comment and every element
+         * whose content is not HTML (script, style, textarea, iframe ...), each as [its first byte, the byte after its
+         * last one], in order. A piece put inside one of them is not read by a browser as the HTML that patchPieceClean()
+         * checked: inside a tag it is an attribute, inside a script it is code. Tags are read as a browser reads them (a
+         * ">" in a quoted attribute value does not end the tag). $open: the text ends inside a place that is not closed.
+         * @param string $html
+         * @param bool $open
+         * @return array<int, array{0: int, 1: int}>
+         */
+        private function patchMarkupZones($html, &$open)
+        {
+            $open = false;
+            $zones = [];
+            $len = strlen($html);
+            $p = 0;
+            while ($p < $len) {
+                $lt = strpos($html, '<', $p);
+                if ($lt === false) {
+                    break;
+                }
+                if (substr($html, $lt, 4) === '<!--') {
+                    $close = strpos($html, '-->', $lt + 4);
+                    $end = ($close === false) ? $len : ($close + 3);
+                    $open = ($close === false);
+                    $zones[] = [$lt, $end];
+                    $p = $end;
+                    continue;
+                }
+                if (!preg_match('#\G<(?:(/?)([a-zA-Z][^ \t\n\r\f/>]*)|[!?/])#', $html, $m, 0, $lt)) {
+                    // a "<" of the text
+                    $p = $lt + 1;
+                    continue;
+                }
+                if (!isset($m[2])) {
+                    // <!doctype ...>, <?...>, </ ...>: to the first ">"
+                    $close = strpos($html, '>', $lt);
+                    $end = ($close === false) ? $len : ($close + 1);
+                    $open = ($close === false);
+                    $zones[] = [$lt, $end];
+                    $p = $end;
+                    continue;
+                }
+                $end = $this->patchTagEnd($html, $lt + strlen($m[0]));
+                $open = ($end < 0);
+                $end = $open ? $len : $end;
+                $name = strtolower($m[2]);
+                if (!$open && ($m[1] === '') && in_array($name, self::PATCH_TEXT_ELEMENTS, true)) {
+                    // the content of the element is text for a browser, to its closing tag
+                    $open = true;
+                    $from = $end;
+                    $end = $len;
+                    while (($name !== 'plaintext') && (($at = stripos($html, '</' . $name, $from)) !== false)) {
+                        $after = $at + 2 + strlen($name);
+                        if (($after >= $len) || (strpos(" \t\n\r\f/>", $html[$after]) !== false)) {
+                            $stop = $this->patchTagEnd($html, $after);
+                            $open = ($stop < 0);
+                            $end = $open ? $len : $stop;
+                            break;
+                        }
+                        $from = $after;
+                    }
+                }
+                $zones[] = [$lt, $end];
+                $p = $end;
+            }
+            return $zones;
+        }
+
+        /**
+         * The byte after the ">" that ends a tag, read from $q (a place after the name of the tag) as a browser reads
+         * attributes: a quoted value runs to its closing quote, whatever is inside. -1 when the tag does not end.
+         * @param string $html
+         * @param int $q
+         * @return int
+         */
+        private function patchTagEnd($html, $q)
+        {
+            $ws = " \t\n\r\f";
+            $len = strlen($html);
+            while ($q < $len) {
+                $q += strspn($html, $ws . '/', $q);
+                if ($q >= $len) {
+                    break;
+                }
+                if ($html[$q] === '>') {
+                    return $q + 1;
+                }
+                // the name of an attribute (a "=" that opens it belongs to the name)
+                $q += 1 + strcspn($html, $ws . '/>=', $q + 1);
+                $q += strspn($html, $ws, $q);
+                if (($q < $len) && ($html[$q] === '=')) {
+                    $q++;
+                    $q += strspn($html, $ws, $q);
+                    if ($q >= $len) {
+                        break;
+                    }
+                    if (($html[$q] === '"') || ($html[$q] === "'")) {
+                        $close = strpos($html, $html[$q], $q + 1);
+                        if ($close === false) {
+                            break;
+                        }
+                        $q = $close + 1;
+                    } else {
+                        $q += strcspn($html, $ws . '>', $q);
+                    }
+                }
+            }
+            return -1;
+        }
+
+        /**
+         * One tag of a new piece, read strictly from its "<" at $lt: <name attribute="value" attribute='value'
+         * attribute=value attribute> or </name>, a space between attributes, no attribute twice, no "<" or ">" inside.
+         * Such a tag is read the same way by every browser and by the cleaning of WordPress. [token, the byte after the
+         * tag] or null when the tag is not of this form.
+         * @param string $html
+         * @param int $lt
+         * @return array{0: string, 1: int}|null
+         */
+        private function patchStrictTag($html, $lt)
+        {
+            $ws = " \t\n\r\f";
+            $letters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+            $len = strlen($html);
+            $q = $lt + 1;
+            $closing = (($q < $len) && ($html[$q] === '/'));
+            if ($closing) {
+                $q++;
+            }
+            $n = strspn($html, $letters . '0123456789-', $q);
+            if (($n === 0) || (strspn($html, $letters, $q, 1) !== 1)) {
+                return null;
+            }
+            $name = strtolower(substr($html, $q, $n));
+            $q += $n;
+            $attrs = [];
+            while (true) {
+                $space = strspn($html, $ws, $q);
+                $q += $space;
+                if ($q >= $len) {
+                    return null;
+                }
+                if ($html[$q] === '>') {
+                    $q++;
+                    break;
+                }
+                if (!$closing && (substr($html, $q, 2) === '/>')) {
+                    $q += 2;
+                    break;
+                }
+                if ($closing || ($space === 0)) {
+                    return null;
+                }
+                $n = strspn($html, $letters . '0123456789_:.-', $q);
+                if (($n === 0) || (strspn($html, $letters . '_:', $q, 1) !== 1)) {
+                    return null;
+                }
+                $attr = strtolower(substr($html, $q, $n));
+                $q += $n;
+                if (isset($attrs[$attr])) {
+                    return null;
+                }
+                $value = '';
+                $r = $q + strspn($html, $ws, $q);
+                if (($r < $len) && ($html[$r] === '=')) {
+                    $r++;
+                    $r += strspn($html, $ws, $r);
+                    if ($r >= $len) {
+                        return null;
+                    }
+                    if (($html[$r] === '"') || ($html[$r] === "'")) {
+                        $close = strpos($html, $html[$r], $r + 1);
+                        if ($close === false) {
+                            return null;
+                        }
+                        $value = substr($html, $r + 1, $close - $r - 1);
+                        if (strpbrk($value, '<>') !== false) {
+                            return null;
+                        }
+                        $r = $close + 1;
+                    } else {
+                        $n = strcspn($html, $ws . '"\'=<>`', $r);
+                        if (($n === 0) || ($r + $n >= $len) || (strpos($ws . '>', $html[$r + $n]) === false)) {
+                            return null;
+                        }
+                        $value = substr($html, $r, $n);
+                        $r += $n;
+                    }
+                    $q = $r;
+                }
+                $attrs[$attr] = html_entity_decode($value, ENT_QUOTES, 'UTF-8');
+            }
+            ksort($attrs);
+            return ['t' . ($closing ? '/' : '') . $name . ' ' . (string)wp_json_encode($attrs), $q];
+        }
+
+        /**
+         * A new piece as tags (name, closing, attributes) and text, so that two forms of the same HTML compare equal:
+         * attribute order and quotes, "/>" and entities do not matter, a removed tag, attribute or word does.
+         * Every "<" that can open a tag must open a tag of the strict form (patchStrictTag()) or a comment <!-- ... -->:
+         * null when one does not - such a piece could be read in one way by the cleaning of WordPress and in another by
+         * a browser, so it is not written.
+         * @param string $html
+         * @return array<int, string>|null
+         */
+        private function patchTokens($html)
+        {
+            $out = [];
+            $text = '';
+            $len = strlen($html);
+            $p = 0;
+            while ($p < $len) {
+                $lt = strpos($html, '<', $p);
+                if ($lt === false) {
+                    $text .= substr($html, $p);
+                    break;
+                }
+                if (($lt + 1 >= $len) || (strspn($html, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ/!?', $lt + 1, 1) !== 1)) {
+                    // a "<" of the text
+                    $text .= substr($html, $p, $lt + 1 - $p);
+                    $p = $lt + 1;
+                    continue;
+                }
+                $text .= substr($html, $p, $lt - $p);
+                if (substr($html, $lt, 4) === '<!--') {
+                    $close = strpos($html, '-->', $lt + 4);
+                    $inner = ($close === false) ? '' : substr($html, $lt + 4, $close - $lt - 4);
+                    // <!--> and <!---> are whole comments for a browser, "--!>" ends one too
+                    if (($close === false) || (substr($html, $lt + 4, 1) === '>') || (substr($html, $lt + 4, 2) === '->') || (strpos($inner, '--!>') !== false)) {
+                        return null;
+                    }
+                    $token = 'c' . trim($inner);
+                    $next = $close + 3;
+                } else {
+                    $tag = $this->patchStrictTag($html, $lt);
+                    if (!is_array($tag)) {
+                        return null;
+                    }
+                    $token = $tag[0];
+                    $next = $tag[1];
+                }
+                if ($text !== '') {
+                    $out[] = 's' . html_entity_decode($text, ENT_QUOTES, 'UTF-8');
+                    $text = '';
+                }
+                $out[] = $token;
+                $p = $next;
+            }
+            if ($text !== '') {
+                $out[] = 's' . html_entity_decode($text, ENT_QUOTES, 'UTF-8');
+            }
+            return $out;
+        }
+
+        /**
+         * A new piece is written only when the cleaning of update_post would remove nothing from it: no script or style,
+         * no tag, attribute or protocol WordPress does not allow in posts, no iframe but YouTube / Vimeo. And only when
+         * it is read one way by everyone: strict tags (patchTokens()), every tag, comment and text element closed
+         * @param string $html
+         * @return bool
+         */
+        private function patchPieceClean($html)
+        {
+            $tokens = $this->patchTokens($html);
+            $open = false;
+            $this->patchMarkupZones($html, $open);
+            if (!is_array($tokens) || $open) {
+                return false;
+            }
+            $raw = preg_replace('#<(script|style)\b[^>]*>.*?</\1\s*>#is', '', $html);
+            $clean = wp_kses(is_string($raw) ? $raw : '', $this->updateAllowedHtml());
+            $clean = $this->removeForeignIframes($clean);
+            return ($clean === $html) || ($this->patchTokens($clean) === $tokens);
+        }
+
+        /**
+         * Images of a new piece must already be on this site (new images are not downloaded by a patch)
+         * @param string $html
+         * @return bool
+         */
+        private function patchImagesLocal($html)
+        {
+            if (!preg_match_all('#<(?:img|source)\b[^>]*>#i', $html, $tags)) {
+                return true;
+            }
+            foreach ($tags[0] as $tag) {
+                if (preg_match_all('#\s(src|srcset)\s*=\s*(?:(["\'])(.*?)\2|([^\s"\'>]+))#is', $tag, $attrs, PREG_SET_ORDER)) {
+                    foreach ($attrs as $attr) {
+                        $value = isset($attr[4]) ? $attr[4] : (isset($attr[3]) ? $attr[3] : '');
+                        $urls = (strtolower($attr[1]) === 'srcset') ? preg_split('#\s*,\s*#', trim($value)) : [$value];
+                        foreach (is_array($urls) ? $urls : [] as $item) {
+                            $url = preg_replace('#\s.*$#s', '', trim((string)$item));
+                            if (is_string($url) && ($url !== '') && !$this->isLocalImage(html_entity_decode($url, ENT_QUOTES, 'UTF-8'))) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        /**
+         * The edits of a patch: a JSON list of {at, cut, put} on the bytes of the current post_content.
+         * Returns [edits sorted by "at" descending, ''] or [[], error, index of the edit]
+         * @param string $json
+         * @param string $content
+         * @return array{0: array<int, array{at: int, cut: int, put: string, i: int}>, 1: string, 2: int}
+         */
+        private function patchEdits($json, $content)
+        {
+            $list = json_decode($json, true);
+            if (!is_array($list) || (count($list) === 0) || (count($list) > self::OP_MAX_EDITS) || (array_keys($list) !== range(0, count($list) - 1))) {
+                return [[], 'bad_edits', -1];
+            }
+            $len = strlen($content);
+            $open = false;
+            $zones = $this->patchMarkupZones($content, $open);
+            if ($open && (count($zones) > 0)) {
+                // the post ends inside a tag, a comment or a script that is not closed: a piece put at the very end is inside it too
+                $last = count($zones) - 1;
+                $zones[$last] = [$zones[$last][0], $len + 1];
+            }
+            $edits = [];
+            foreach ($list as $i => $e) {
+                if (!is_array($e) || !isset($e['at'], $e['cut'], $e['put']) || !is_int($e['at']) || !is_int($e['cut']) || !is_string($e['put'])) {
+                    return [[], 'bad_edits', $i];
+                }
+                $at = $e['at'];
+                $cut = $e['cut'];
+                $put = $e['put'];
+                if (($at < 0) || ($cut < 0) || ($at + $cut > $len) || (($cut === 0) && ($put === ''))
+                    || (strlen($put) > self::OP_MAX_PIECE) || !preg_match('//u', $put)
+                ) {
+                    return [[], 'bad_edits', $i];
+                }
+                // a cut inside a UTF-8 character
+                foreach ([$at, $at + $cut] as $p) {
+                    if (($p < $len) && ((ord($content[$p]) & 0xC0) === 0x80)) {
+                        return [[], 'bad_edits', $i];
+                    }
+                }
+                // a cut inside a tag, a comment or the text of a script: the new piece would be read there as an attribute
+                // or as code, not as the HTML that was checked
+                foreach ($zones as $zone) {
+                    if ($zone[0] >= $at + $cut) {
+                        break;
+                    }
+                    if ((($at > $zone[0]) && ($at < $zone[1])) || (($at + $cut > $zone[0]) && ($at + $cut < $zone[1]))) {
+                        return [[], 'bad_edits', $i];
+                    }
+                }
+                $edits[] = ['at' => $at, 'cut' => $cut, 'put' => $put, 'i' => $i];
+            }
+            usort($edits, function ($a, $b) {
+                return $a['at'] - $b['at'];
+            });
+            $end = -1;
+            $prev = -1;
+            foreach ($edits as $e) {
+                // no overlap, no two edits at one place
+                if (($e['at'] < $end) || ($e['at'] === $prev)) {
+                    return [[], 'bad_edits', $e['i']];
+                }
+                $end = $e['at'] + $e['cut'];
+                $prev = $e['at'];
+            }
+            $out = [];
+            foreach (array_reverse($edits) as $e) {
+                $out[] = ['at' => $e['at'], 'cut' => $e['cut'], 'put' => $e['put'], 'i' => $e['i']];
+            }
+            /** @var array<int, array{at: int, cut: int, put: string, i: int}> $out */
+            return [$out, '', -1];
+        }
+
+        /**
+         * Webhook action "publish_once": the action "post" (publishPost(), not changed) for a new post, run at most once per
+         * key. The new post gets the meta _seowriting_op = key at once, inside wp_insert_post(), so get_op finds it even when
+         * the request broke off after that.
+         * @param array<string, mixed> $settings
+         * @param array<mixed> $data
+         * @return array<string, mixed>
+         */
+        private function publishOnce($settings, $data)
+        {
+            $key = $this->opKey($data);
+            if ($key === '') {
+                return ['result' => 0, 'error' => 'bad_key'];
+            }
+            if (isset($data['post_id'])) {
+                return ['result' => 0, 'error' => 'bad_request', 'reason' => 'post_id'];
+            }
+            $this->opCleanUp();
+            $record = ['t' => time(), 's' => 'started', 'a' => 'publish_once', 'since' => time(), 'post_id' => 0];
+            if (!$this->opClaim($key, $record)) {
+                $old = $this->opRead($key);
+                return is_array($old) ? $this->opRepeat($old, 'publish_once') : ['result' => 0, 'error' => 'op_store_failed'];
+            }
+
+            $marked = 0;
+            // the type of the post publishPost() makes: a menu item or another post a site adds by itself is not marked
+            $type = (isset($data['post_type']) && is_scalar($data['post_type'])) ? (string)$data['post_type'] : 'post';
+            $marker = function ($post_id, $post, $update) use ($key, $type, &$marked) {
+                if (($marked === 0) && !$update && ($post instanceof WP_Post) && ($post->post_type === $type)) {
+                    $marked = (int)$post_id;
+                    add_post_meta($marked, self::OP_POST_META, $key);
+                }
+            };
+            add_action('wp_insert_post', $marker, 10, 3);
+            try {
+                $rs = $this->withImportKses(function () use ($settings, $data) {
+                    return $this->publishPost(isset($settings['user_id']) ? $settings['user_id'] : 0, $data);
+                });
+            } finally {
+                remove_action('wp_insert_post', $marker, 10);
+            }
+
+            $ok = ($this->opInt($rs, 'result') === 1);
+            $record['s'] = $ok ? 'done' : 'failed';
+            $record['post_id'] = $ok ? $this->opInt($rs, 'post_id') : $marked;
+            $record['answer'] = is_array($rs) ? $rs : ['result' => 0, 'error' => 'publish_failed'];
+            $this->opWrite($key, $record);
+            return $record['answer'];
+        }
+
+        /** @return array<string, int|string> */
+        private function editSupport()
+        {
+            $ready = $this->canLockEdit() ? 1 : 0;
+            return ['safe_protocol' => 2, 'safe_patch' => $ready, 'safe_link' => $ready,
+                'safe_actions' => 1, 'build' => '1170-sw-20261216-2'];
+        }
+
+        /** @return bool */
+        private function canLockEdit()
+        {
+            global $wpdb;
+            $engines = $wpdb->get_var($wpdb->prepare(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()
+                 AND table_name IN (%s,%s,%s) AND engine='InnoDB'", $wpdb->posts, $wpdb->postmeta, $wpdb->options));
+            return (int)$engines === 3 && (string)$wpdb->get_var('SELECT @@session.autocommit') === '1';
+        }
+
+        /**
+         * Called with both posts and their metadata locked. No HTTP lookups.
+         * @param int $source
+         * @param array{id:int,url:string,source_url:string,title:string,sha256:string,words:string} $guard
+         * @return bool
+         */
+        private function linkCurrent($source, $guard)
+        {
+            foreach ([$source => 'source_url', $guard['id'] => 'url'] as $post => $key) {
+                wp_cache_delete($post, 'posts');
+                wp_cache_delete($post, 'post_meta');
+                $row = $this->opPostRow($post);
+                if (!$row || $row['post_type'] !== 'post' || $row['post_status'] !== 'publish'
+                    || $row['post_password'] !== '' || get_post_meta($post, '_elementor_edit_mode', true) === 'builder'
+                    || get_permalink($post) !== $guard[$key]) return false;
+                if ($key === 'url' && ($row['post_title'] !== $guard['title']
+                    || hash('sha256', $row['post_content']) !== $guard['sha256'])) return false;
+            }
+            return true;
+        }
+
+        /**
+         * Only webhook dispatch calls this wrapper. Never join a caller's transaction.
+         * @param 'patchLink'|'patchPost'|'patchHead'|'patchElementor'|'undoPatch'|'undoElementor' $method
+         * @param array<string,string> $data
+         * @return array<string,mixed>
+         */
+        private function lockedEdit($method, $data)
+        {
+            global $wpdb;
+            $no = ['result' => 0, 'error' => 'edit_lock_unavailable'];
+            $undo = strpos($method, 'undo') === 0;
+            if ($undo) {
+                $of = $this->opKey($data, 'undo_of');
+                $old = $of !== '' ? $this->opRead($of) : null;
+                // Preserve legacy receipts for inspection. They cannot prove
+                // that the owner left the excerpt, slug and SEO untouched.
+                if (is_array($old) && ($old['s'] ?? '') === 'done' && !isset($old['original_head'])) {
+                    return ['result' => 0, 'error' => 'legacy_review_required'];
+                }
+                $id = is_array($old) ? $this->opInt($old, 'post_id') : 0;
+            } else {
+                $id = (int)($data['post_id'] ?? 0);
+            }
+            if ($id <= 0 || !$this->canLockEdit()) {
+                return $no;
+            }
+            if (!$undo && (!isset($data['expected_head']) || !isset($data['expected_after']))) {
+                return ['result' => 0, 'error' => 'edit_proof_required'];
+            }
+            $link = $method === 'patchLink';
+            $ids = [$id];
+            $changed = ['result'=>0, 'error'=>'link_changed'];
+            if ($link) {
+                if (!is_string($data['link_guard'] ?? null) || isset($data['head_json'])) return $changed;
+                $guard = json_decode($data['link_guard'], true);
+                if (!is_array($guard) || !is_int($guard['id'] ?? null) || $guard['id'] <= 0 || $guard['id'] === $id) return $changed;
+                foreach (['url','title','sha256','source_url','words'] as $key) {
+                    if (!is_string($guard[$key] ?? null) || trim($guard[$key]) === '') return $changed;
+                }
+                /** @var array{id:int,url:string,source_url:string,title:string,sha256:string,words:string} $guard */
+                if ($guard['url'] === $guard['source_url'] || !parse_url($guard['url'], PHP_URL_HOST)
+                    || parse_url($guard['url'], PHP_URL_HOST) !== parse_url($guard['source_url'], PHP_URL_HOST)
+                    || strpbrk($guard['words'], '<>') !== false) return $changed;
+                $ids[] = $guard['id'];
+                sort($ids, SORT_NUMERIC);
+            }
+            // SET TRANSACTION applies only to the next transaction and fails inside an
+            // existing one. Never START there: that would commit the caller's changes.
+            $previous = $wpdb->suppress_errors(true);
+            try {
+                $ready = $wpdb->query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ') !== false;
+            } finally {
+                $wpdb->suppress_errors($previous);
+            }
+            if (!$ready || false === $wpdb->query('START TRANSACTION')) {
+                return $no;
+            }
+            $finished = false;
+            try {
+                $mark = 'sw_edit_' . bin2hex(random_bytes(10));
+                if (false === $wpdb->query('SAVEPOINT ' . $mark)) return $no;
+                // Lock in the same order for A -> B and B -> A.
+                foreach ($ids as $locked) {
+                    if ((int)$wpdb->get_var($wpdb->prepare("SELECT ID FROM {$wpdb->posts} WHERE ID=%d FOR UPDATE", $locked)) !== $locked
+                        || false === $wpdb->query($wpdb->prepare("SELECT meta_id FROM {$wpdb->postmeta} WHERE post_id=%d FOR UPDATE", $locked))) {
+                        return $link ? $changed : $no;
+                    }
+                }
+                if ($link && !$this->linkCurrent($id, $guard)) return $changed;
+                clean_post_cache($id);
+                wp_cache_delete($id, 'post_meta');
+                $row = $this->opPostRow($id);
+                if (!$row) return $no;
+                $before = $this->headRead($id, $row);
+                if ($undo && !$this->opRead($this->opKey($data))) {
+                    $old=$this->opRead($of);
+                    if (!isset($old['saved_head']) || $old['saved_head']!==$this->headSha($before)
+                        || $row['post_status']!=='publish' || $row['post_password']!==''
+                        || ($old['saved_slug']??'')!==($row['post_name']??'')
+                        || ($old['saved_excerpt']??'')!==hash('sha256',$row['post_excerpt'])) {
+                        return ['result'=>0,'error'=>'changed_since'];
+                    }
+                }
+                if (!$undo) {
+                    if ($data['expected_head'] !== $this->headSha($before)) {
+                        $old = $this->opRead($this->opKey($data));
+                        if (!$old) return ['result'=>0,'error'=>'head_mismatch'];
+                    }
+                    if (!preg_match('/^[a-f0-9]{64}$/D', $data['expected_after'])) return $no;
+                }
+                // A key represents a particular operation, never proof of today's content.
+                $payload = array_intersect_key($data, array_flip(['post_id','undo_of','base_sha256',
+                    'expected_after','expected_head','link_guard','edits_json','ops_json','head_json']));
+                ksort($payload);
+                $fingerprint = hash('sha256', $method . wp_json_encode($payload));
+                // Record the intended head before calling WordPress, even if a hook
+                // commits early. Only a completed transaction adds request_sha.
+                $target = $before;
+                if (!$undo && isset($data['head_json'])) {
+                    $fields = json_decode($data['head_json'], true);
+                    if (!is_array($fields)) return ['result'=>0,'error'=>'bad_head'];
+                    foreach (['title','seo_title','seo_description'] as $field) {
+                        if (!isset($fields[$field])) continue;
+                        if (!is_string($fields[$field])) return ['result'=>0,'error'=>'bad_head'];
+                        $target[$field] = $fields[$field];
+                    }
+                }
+                $data['_edit_guard'] = ['original_head'=>$this->headSha($before),
+                    'saved_head'=>$undo ? ($old['original_head']??'') : $this->headSha($target),
+                    'saved_slug'=>$row['post_name']??'', 'saved_excerpt'=>hash('sha256',$row['post_excerpt'])];
+                $answer = $link ? $this->patchPost($data) : $this->$method($data);
+                if ($link && !empty($answer['result']) && !$this->linkCurrent($id, $guard)) {
+                    $answer = $changed;
+                }
+                // WordPress hooks may commit, roll back, or lose the connection. A
+                // missing savepoint means the caller must reconcile the actual result.
+                $previous = $wpdb->suppress_errors(true);
+                try {
+                    $intact = $wpdb->query('RELEASE SAVEPOINT ' . $mark) !== false;
+                } finally {
+                    $wpdb->suppress_errors($previous);
+                }
+                if (!$intact) return ['result'=>0,'error'=>'edit_transaction_lost'];
+                if (empty($answer['result'])) return $answer;
+                $record = $this->opRead($this->opKey($data));
+                if (!$record || $record['s'] !== 'done' || $this->opInt($answer, 'post_id') !== $id
+                    || (!$undo && $answer['after_sha256'] !== $data['expected_after'])) {
+                    return ['result'=>0,'error'=>'edit_not_proven'];
+                }
+                if (!empty($answer['repeat'])) {
+                    if (($record['request_sha'] ?? '') !== $fingerprint
+                        || ($record['saved_head'] ?? '') !== $this->headSha($before)
+                        || hash('sha256',$this->headText($id,$row)) !== $answer['after_sha256']
+                        || $row['post_status'] !== 'publish' || $row['post_password'] !== ''
+                        || ($record['saved_slug'] ?? '') !== ($row['post_name'] ?? '')
+                        || ($record['saved_excerpt'] ?? '') !== hash('sha256',$row['post_excerpt'])) {
+                        return ['result'=>0,'error'=>'edit_replay_conflict'];
+                    }
+                } else {
+                    $actual = $this->opPostRow($id);
+                    wp_cache_delete($id, 'post_meta');
+                    if (!$actual || $actual['post_status'] !== 'publish' || $actual['post_password'] !== ''
+                        || ($actual['post_name'] ?? '') !== ($row['post_name'] ?? '')
+                        || $actual['post_type'] !== $row['post_type'] || $actual['post_excerpt'] !== $row['post_excerpt']
+                        || hash('sha256', $this->headText($id, $actual)) !== $answer['after_sha256']) {
+                        return ['result'=>0,'error'=>'edit_not_proven'];
+                    }
+                    if ($link) {
+                        $wrap = '<a href="' . htmlspecialchars($guard['url'], ENT_QUOTES | ENT_HTML5, 'UTF-8')
+                            . '">' . $guard['words'] . '</a>';
+                        if (substr_count($actual['post_content'], $wrap) !== 1
+                            || str_replace($wrap, $guard['words'], $actual['post_content']) !== $row['post_content']) {
+                            return $changed;
+                        }
+                    }
+                    $saved = $this->headSha($this->headRead($id,$actual));
+                    if ($saved !== ($undo ? ($old['original_head']??'') : $this->headSha($target))) {
+                        return ['result'=>0,'error'=>'unexpected_head'];
+                    }
+                    $record['request_sha'] = $fingerprint;
+                    $record['original_head'] = $this->headSha($before);
+                    $record['saved_head'] = $saved;
+                    $record['saved_slug'] = $actual['post_name'] ?? '';
+                    $record['saved_excerpt'] = hash('sha256',$actual['post_excerpt']);
+                    if (!$this->opWrite($this->opKey($data),$record)) return $no;
+                }
+                if (false === $wpdb->query('COMMIT')) {
+                    return ['result'=>0,'error'=>'op_in_progress'];
+                }
+                $finished = true;
+                return $answer;
+            } finally {
+                if (!$finished) $wpdb->query('ROLLBACK');
+                if ($link) {
+                    wp_cache_delete($guard['id'], 'posts');
+                    wp_cache_delete($guard['id'], 'post_meta');
+                }
+                clean_post_cache($id);
+                wp_cache_delete($id, 'post_meta');
+            }
+        }
+
+        /**
+         * Webhook action "patch_post": changes only the given pieces of the post_content of a published post (blocks or
+         * classic), when it is still the version the edits were made for (base_sha256 = sha256 of post_content).
+         * The new pieces must pass the cleaning of update_post unchanged; then the post is saved with the cleaning filters of
+         * WordPress off (withRawSave()), so the rest of an old post (scripts, forms, embeds) stays byte for byte. The copy
+         * "before" goes into the row of the key first. After the save the stored post must be exactly the new text with the
+         * old title and excerpt; otherwise the copy "before" is put back and the answer is save_changed_other.
+         * @param array<mixed> $data
+         * @return array<string, mixed>
+         */
+        private function patchPost($data)
+        {
+            $key = $this->opKey($data);
+            if ($key === '') {
+                return ['result' => 0, 'error' => 'bad_key'];
+            }
+            $this->opCleanUp();
+            $post_id = (isset($data['post_id']) && is_numeric($data['post_id'])) ? (int)$data['post_id'] : 0;
+            $record = ['t' => time(), 's' => 'started', 'a' => 'patch_post', 'since' => time(), 'post_id' => $post_id] + (is_array($data['_edit_guard'] ?? null) ? $data['_edit_guard'] : []);
+            if (!$this->opClaim($key, $record)) {
+                $old = $this->opRead($key);
+                return is_array($old) ? $this->opRepeat($old, 'patch_post') : ['result' => 0, 'error' => 'op_store_failed'];
+            }
+            $fail = function ($answer) use ($key, &$record) {
+                $record['s'] = 'failed';
+                $record['answer'] = $answer;
+                if (!isset($answer['restored']) || ($answer['restored'] === 1)) {
+                    // the post is as before: no copy to keep (a failed restore keeps it for a person)
+                    unset($record['undo']);
+                }
+                $this->opWrite($key, $record);
+                return $answer;
+            };
+
+            $base = strtolower($this->changesParam($data, 'base_sha256'));
+            $json = (isset($data['edits_json']) && is_string($data['edits_json'])) ? $data['edits_json'] : '';
+            if (!preg_match('/^[0-9a-f]{64}$/', $base) || ($json === '')) {
+                return $fail(['result' => 0, 'error' => 'bad_request']);
+            }
+            list($row, $error, $editor) = $this->opPatchablePost($post_id);
+            if (!is_array($row)) {
+                return $fail(($editor !== '') ? ['result' => 0, 'error' => $error, 'editor' => $editor] : ['result' => 0, 'error' => $error]);
+            }
+            $content = $row['post_content'];
+            $current = hash('sha256', $content);
+            if ($current !== $base) {
+                return $fail(['result' => 0, 'error' => 'version_mismatch', 'current_sha256' => $current]);
+            }
+            list($edits, $error, $index) = $this->patchEdits($json, $content);
+            if ($error !== '') {
+                return $fail(['result' => 0, 'error' => $error, 'index' => $index]);
+            }
+            $new = $content;
+            foreach ($edits as $e) {
+                if (!$this->patchPieceClean($e['put'])) {
+                    return $fail(['result' => 0, 'error' => 'piece_cleaned', 'index' => $e['i']]);
+                }
+                if (!$this->patchImagesLocal($e['put'])) {
+                    return $fail(['result' => 0, 'error' => 'foreign_image', 'index' => $e['i']]);
+                }
+                // from the end: the places of the edits before it do not move
+                $new = substr($new, 0, $e['at']) . $e['put'] . substr($new, $e['at'] + $e['cut']);
+            }
+            if ($new === $content) {
+                return $fail(['result' => 0, 'error' => 'bad_edits', 'reason' => 'no_change', 'index' => -1]);
+            }
+            // the head (title, SEO title, description): only when head_json is given
+            $head = null;
+            if (isset($data['head_json'])) {
+                list($head, $error, $head_now) = $this->headPlan($data['head_json'], $post_id, $row);
+                if (!is_array($head)) {
+                    return $fail(($head_now !== '') ? ['result' => 0, 'error' => $error, 'current_head_sha256' => $head_now] : ['result' => 0, 'error' => $error]);
+                }
+            }
+
+            $before = ['post_content' => $content, 'post_title' => $row['post_title'], 'post_excerpt' => $row['post_excerpt']];
+            $after = hash('sha256', $new);
+            if (isset($data['expected_after']) && $data['expected_after'] !== $after) {
+                return $fail(['result'=>0,'error'=>'unexpected_result']);
+            }
+            $record['before_sha256'] = $current;
+            $record['after_sha256'] = $after;
+            $record['undo'] = [
+                'content' => base64_encode($content),
+                'title' => base64_encode($row['post_title']),
+                'excerpt' => base64_encode($row['post_excerpt']),
+            ];
+            if (is_array($head)) {
+                $record['undo']['head'] = ['seo_before' => $head['seo_before']];
+                $record['head'] = ['seo' => $head['seo'], 'title' => $head['title'], 'seo_after' => $head['seo_after']];
+            }
+            if (!$this->opWrite($key, $record)) {
+                return $fail(['result' => 0, 'error' => 'op_store_failed']);
+            }
+
+            $this->opTimeLimit();
+            $want = ['post_content' => $new, 'post_title' => is_array($head) ? $head['title'] : $row['post_title'], 'post_excerpt' => $row['post_excerpt']];
+            if (is_array($head)) {
+                // the meta first: the save of the post that follows makes the SEO plugin read it again
+                $this->headWriteMeta($post_id, $head['seo_after']);
+            }
+            $saved = $this->opSave($post_id, $want, false);
+            if (!is_array($saved) || !$this->opSame($saved, $want) || ($saved['post_status'] !== 'publish')
+                || (is_array($head) && !$this->headMetaIs($post_id, $head['seo_after']))) {
+                if (is_array($head)) {
+                    $this->headWriteMeta($post_id, $this->headMetaBefore($head['seo_before']));
+                }
+                $back = $this->opSave($post_id, $before, true);
+                $restored = is_array($back) && $this->opSame($back, $before)
+                    && (!is_array($head) || $this->headMetaIs($post_id, $this->headMetaBefore($head['seo_before'])));
+                return $fail(['result' => 0, 'error' => 'save_changed_other', 'restored' => $restored ? 1 : 0]);
+            }
+
+            $record['s'] = 'done';
+            $record['answer'] = [
+                'result' => 1,
+                'post_id' => $post_id,
+                'before_sha256' => $current,
+                'after_sha256' => $after,
+                'modified_gmt' => $saved['post_modified_gmt'],
+                'url' => get_permalink($post_id),
+                'op' => 'done',
+            ];
+            if (is_array($head)) {
+                $record['answer'] += $this->headDone($post_id);
+            }
+            $this->opWrite($key, $record);
+            return $record['answer'];
+        }
+
+        /**
+         * Webhook action "undo_patch": puts back the copy "before" of a done patch_post (undo_of = its key), byte for byte,
+         * only while the post is exactly as that patch left it. No text from outside is taken. Run at most once per key
+         * (op_key); a patch is undone once.
+         * @param array<mixed> $data
+         * @return array<string, mixed>
+         */
+        private function undoPatch($data)
+        {
+            $key = $this->opKey($data);
+            $of = $this->opKey($data, 'undo_of');
+            if (($key === '') || ($of === '') || ($key === $of)) {
+                return ['result' => 0, 'error' => 'bad_key'];
+            }
+            $this->opCleanUp();
+            $record = ['t' => time(), 's' => 'started', 'a' => 'undo_patch', 'since' => time(), 'undo_of' => $of, 'post_id' => 0] + (is_array($data['_edit_guard'] ?? null) ? $data['_edit_guard'] : []);
+            if (!$this->opClaim($key, $record)) {
+                $old = $this->opRead($key);
+                return is_array($old) ? $this->opRepeat($old, 'undo_patch') : ['result' => 0, 'error' => 'op_store_failed'];
+            }
+            $fail = function ($answer) use ($key, &$record) {
+                $record['s'] = 'failed';
+                $record['answer'] = $answer;
+                $this->opWrite($key, $record);
+                return $answer;
+            };
+
+            $patch = $this->opRead($of);
+            if (is_array($patch) && isset($patch['a']) && ($patch['a'] === 'patch_head')) {
+                // the undo of an edit of the head alone: its own function, the rest of this one is for patch_post
+                $answer = $this->undoHead($key, $of, $patch);
+                $record['post_id'] = $this->opInt($patch, 'post_id');
+                $record['s'] = ($this->opInt($answer, 'result') === 1) ? 'done' : 'failed';
+                $record['answer'] = $answer;
+                $this->opWrite($key, $record);
+                return $answer;
+            }
+            if (!is_array($patch) || !isset($patch['a']) || ($patch['a'] !== 'patch_post')) {
+                return $fail(['result' => 0, 'error' => 'op_not_found']);
+            }
+            $this->opTouch($of);
+            if (isset($patch['s']) && ($patch['s'] === 'expired')) {
+                return $fail(['result' => 0, 'error' => 'undo_expired']);
+            }
+            if (!isset($patch['s']) || ($patch['s'] !== 'done') || !isset($patch['undo']) || !is_array($patch['undo'])) {
+                return $fail(['result' => 0, 'error' => 'op_not_done']);
+            }
+            if (!empty($patch['undone_by'])) {
+                return $fail(['result' => 0, 'error' => 'already_undone', 'undone_by' => $this->opStr($patch, 'undone_by')]);
+            }
+            $post_id = $this->opInt($patch, 'post_id');
+            $record['post_id'] = $post_id;
+            $before = [
+                'post_content' => (string)base64_decode($this->opStr($patch['undo'], 'content'), true),
+                'post_title' => (string)base64_decode($this->opStr($patch['undo'], 'title'), true),
+                'post_excerpt' => (string)base64_decode($this->opStr($patch['undo'], 'excerpt'), true),
+            ];
+            $before_sha = $this->opStr($patch, 'before_sha256');
+            if (hash('sha256', $before['post_content']) !== $before_sha) {
+                return $fail(['result' => 0, 'error' => 'op_broken']);
+            }
+            $row = $this->opPostRow($post_id);
+            if (!is_array($row) || in_array($row['post_status'], ['trash', 'auto-draft', 'inherit'], true)) {
+                return $fail(['result' => 0, 'error' => 'post_not_found']);
+            }
+            $current = hash('sha256', $row['post_content']);
+            $done = function () use ($key, $of, $patch, $post_id, $before_sha, &$record) {
+                $patch['undone_by'] = $key;
+                $this->opWrite($of, $patch);
+                $record['s'] = 'done';
+                $record['answer'] = [
+                    'result' => 1,
+                    'post_id' => $post_id,
+                    'after_sha256' => $before_sha,
+                    'url' => get_permalink($post_id),
+                    'op' => 'done',
+                ];
+                $this->opWrite($key, $record);
+                return $record['answer'];
+            };
+            // a patch with a head: the title and the SEO meta it wrote go back too, only while they are what it wrote
+            $head = (isset($patch['head']) && is_array($patch['head'])) ? $patch['head'] : null;
+            $head_before = (is_array($head) && isset($patch['undo']['head']['seo_before']) && is_array($patch['undo']['head']['seo_before']))
+                ? $this->headMetaBefore($patch['undo']['head']['seo_before']) : [];
+            $head_after = (is_array($head) && isset($head['seo_after']) && is_array($head['seo_after'])) ? $head['seo_after'] : [];
+            if (($current === $before_sha)
+                && (!is_array($head) || (($row['post_title'] === $before['post_title']) && $this->headMetaIs($post_id, $head_before)))) {
+                // already as before (put back by someone else): nothing to write
+                return $done();
+            }
+            if (($current !== ($this->opStr($patch, 'after_sha256')))
+                || ($row['post_title'] !== (is_array($head) ? $this->opStr($head, 'title') : $before['post_title']))
+                || ($row['post_excerpt'] !== $before['post_excerpt'])
+                || (is_array($head) && !$this->headMetaIs($post_id, $head_after))
+            ) {
+                return $fail(['result' => 0, 'error' => 'changed_since', 'current_sha256' => $current]);
+            }
+            if ($row['post_status'] !== 'publish') {
+                return $fail(['result' => 0, 'error' => 'not_published']);
+            }
+
+            $this->opTimeLimit();
+            if (is_array($head)) {
+                $this->headWriteMeta($post_id, $head_before);
+            }
+            $saved = $this->opSave($post_id, $before, true);
+            if (!is_array($saved) || !$this->opSame($saved, $before) || (is_array($head) && !$this->headMetaIs($post_id, $head_before))) {
+                return $fail(['result' => 0, 'error' => 'save_changed_other', 'restored' => 0]);
+            }
+            return $done();
+        }
+
+        /**
+         * Webhook action "get_op": the state of a key (none, started, done, failed, expired) and its answer. For a key that
+         * started and never ended: the post with its mark (publish_once) or the sha256 of the post now (patch_post), so the
+         * site can tell what happened without sending again.
+         * @param array<mixed> $data
+         * @return array<string, mixed>
+         */
+        private function getOp($data)
+        {
+            global $wpdb;
+            $key = $this->opKey($data);
+            if ($key === '') {
+                return ['result' => 0, 'error' => 'bad_key'];
+            }
+            $this->opCleanUp();
+            $record = $this->opRead($key);
+            if (!is_array($record)) {
+                return ['result' => 1, 'op' => ['state' => 'none']];
+            }
+            $this->opTouch($key);
+            $op = [
+                'state' => $this->opStr($record, 's'),
+                'action' => $this->opStr($record, 'a'),
+                'post_id' => $this->opInt($record, 'post_id'),
+                'since' => $this->opInt($record, 'since'),
+            ];
+            foreach (['before_sha256', 'after_sha256', 'undo_of', 'undone_by', 'answer'] as $field) {
+                if (isset($record[$field])) {
+                    $op[$field] = $record[$field];
+                }
+            }
+            if ($op['state'] === 'started') {
+                if ($op['action'] === 'publish_once') {
+                    $found = $wpdb->get_var($wpdb->prepare(
+                        "SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = %s AND meta_value = %s ORDER BY post_id LIMIT 1",
+                        self::OP_POST_META,
+                        $key
+                    ));
+                    $op['found_post_id'] = is_numeric($found) ? (int)$found : 0;
+                    if ($op['found_post_id'] > 0) {
+                        $p = get_post($op['found_post_id']);
+                        $op['found_status'] = ($p instanceof WP_Post) ? $p->post_status : '';
+                    }
+                } elseif ($op['post_id'] > 0) {
+                    $row = $this->opPostRow($op['post_id']);
+                    $op['current_sha256'] = is_array($row) ? hash('sha256', $row['post_content']) : '';
+                }
+            }
+            if ($op['state'] === 'done' && $op['action'] !== 'publish_once' && !isset($record['request_sha'])) {
+                $op['manual_review'] = 1;
+            }
+            if ($op['state']==='done' && isset($record['original_head']) && !isset($record['request_sha'])) {
+                $op['answer']=['result'=>0,'error'=>'edit_transaction_lost'];
+            }
+            return ['result' => 1, 'op' => $op];
+        }
+
+        /**
+         * Elementor (1.17.0): get_elementor, patch_elementor, undo_elementor. A post made in Elementor
+         * shows the tree of _elementor_data, not post_content, so the careful edit of patch_post cannot change it. These
+         * actions work on the tree: the sha256 of the exact string of _elementor_data is the version, the edits name
+         * elements by their ids. The keys live in the rows of the operations above (get_op answers them too), the copy
+         * "before" holds both the tree and post_content. Nothing above is changed by them.
+         */
+        const EL_DATA_META = '_elementor_data';
+        const EL_MAX_IDS = 20;
+        const EL_MAX_BYTES = 2000000;
+        const EL_CSS_CLASS = 'Elementor\\Core\\Files\\CSS\\Post';
+
+        /**
+         * The string of _elementor_data exactly as it is stored, read past every cache; null when the post has none
+         * @param int $post_id
+         * @return string|null
+         */
+        private function elData($post_id)
+        {
+            global $wpdb;
+            $value = $wpdb->get_var($wpdb->prepare(
+                "SELECT meta_value FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key = %s ORDER BY meta_id LIMIT 1",
+                $post_id,
+                self::EL_DATA_META
+            ));
+            return is_string($value) ? $value : null;
+        }
+
+        /**
+         * Elementor is there and has what a careful save needs: '' or elementor_off / elementor_old
+         * @return string
+         */
+        private function elReady()
+        {
+            if (!class_exists('Elementor\\Plugin')) {
+                return 'elementor_off';
+            }
+            $db = $this->elDb();
+            if (!is_object($db) || !method_exists($db, 'save_plain_text') || !class_exists(self::EL_CSS_CLASS)) {
+                return 'elementor_old';
+            }
+            return '';
+        }
+
+        /**
+         * The database helper of Elementor (Plugin::$instance->db), null when there is none. The classes of Elementor are
+         * named by strings: the plugin must load and pass its checks on sites without Elementor
+         * @return object|null
+         */
+        private function elDb()
+        {
+            $class = 'Elementor\\Plugin';
+            if (!class_exists($class) || !property_exists($class, 'instance')) {
+                return null;
+            }
+            $instance = $class::$instance;
+            if (!is_object($instance) || !isset($instance->db) || !is_object($instance->db)) {
+                return null;
+            }
+            return $instance->db;
+        }
+
+        /**
+         * A published post made in Elementor with its tree: [row, data, ''] or [null, '', error]
+         * @param int $post_id
+         * @return array{0: array<string, string>|null, 1: string, 2: string}
+         */
+        private function elPost($post_id)
+        {
+            $row = ($post_id > 0) ? $this->opPostRow($post_id) : null;
+            if (!is_array($row) || !in_array($row['post_type'], $this->getPostTypes(), true)) {
+                return [null, '', 'post_not_found'];
+            }
+            if ($row['post_status'] !== 'publish') {
+                return [null, '', 'not_published'];
+            }
+            if ($row['post_password'] !== '') {
+                return [null, '', 'password'];
+            }
+            if (get_post_meta($post_id, '_elementor_edit_mode', true) !== 'builder') {
+                return [null, '', 'not_elementor'];
+            }
+            $data = $this->elData($post_id);
+            if (!is_string($data) || ($data === '')) {
+                return [null, '', 'not_elementor'];
+            }
+            if (strlen($data) + strlen($row['post_content']) > self::OP_MAX_CONTENT) {
+                return [null, '', 'too_large'];
+            }
+            return [$row, $data, ''];
+        }
+
+        /**
+         * Webhook action "get_elementor": the tree of posts made in Elementor, exactly as stored (post_ids = "12,15", at most
+         * 20). Read only. A post that is not published, has a password or is not an Elementor post comes with its error;
+         * when the answer would pass 2 MB the rest comes with the error "later" (ask again).
+         * @param array<mixed> $data
+         * @return array<string, mixed>
+         */
+        private function getElementor($data)
+        {
+            $list = $this->changesParam($data, 'post_ids');
+            if (!preg_match('/^[1-9][0-9]{0,19}(,[1-9][0-9]{0,19})*$/', $list)) {
+                return ['result' => 0, 'error' => 'bad_request'];
+            }
+            $ids = array_values(array_unique(array_map('intval', explode(',', $list))));
+            if (count($ids) > self::EL_MAX_IDS) {
+                return ['result' => 0, 'error' => 'bad_request'];
+            }
+            $ready = $this->elReady();
+            $posts = [];
+            $bytes = 0;
+            foreach ($ids as $id) {
+                if ($ready === 'elementor_off') {
+                    $posts[] = ['post_id' => $id, 'error' => 'elementor_off'];
+                    continue;
+                }
+                list($row, $tree, $error) = $this->elPost($id);
+                if (!is_array($row)) {
+                    $posts[] = ['post_id' => $id, 'error' => $error];
+                    continue;
+                }
+                if (($bytes > 0) && ($bytes + strlen($tree) > self::EL_MAX_BYTES)) {
+                    $posts[] = ['post_id' => $id, 'error' => 'later'];
+                    continue;
+                }
+                $bytes += strlen($tree);
+                $posts[] = [
+                    'post_id' => $id,
+                    'data' => $tree,
+                    'data_sha256' => hash('sha256', $tree),
+                    'content_sha256' => hash('sha256', $row['post_content']),
+                    'modified_gmt' => $row['post_modified_gmt'],
+                ];
+            }
+            return [
+                'result' => 1,
+                'elementor' => defined('ELEMENTOR_VERSION') ? (string)constant('ELEMENTOR_VERSION') : '',
+                'posts' => $posts,
+            ];
+        }
+
+        /**
+         * Every element of a tree by id: id => [the element, count]
+         * @param mixed $list
+         * @param array<string, array{0: array<mixed>, 1: int}> $map
+         * @return void
+         */
+        private function elIndex($list, &$map)
+        {
+            if (!is_array($list)) {
+                return;
+            }
+            foreach ($list as $el) {
+                if (!is_array($el)) {
+                    continue;
+                }
+                $id = (isset($el['id']) && is_string($el['id'])) ? $el['id'] : '';
+                if ($id !== '') {
+                    $map[$id] = [$el, isset($map[$id]) ? $map[$id][1] + 1 : 1];
+                }
+                if (isset($el['elements'])) {
+                    $this->elIndex($el['elements'], $map);
+                }
+            }
+        }
+
+        /**
+         * Settings of a widget without its text: what makes its look, in a stable form
+         * @param mixed $settings
+         * @param string $type
+         * @return string
+         */
+        private function elLook($settings, $type)
+        {
+            if (!is_array($settings)) {
+                return '[]';
+            }
+            unset($settings['title'], $settings['header_size'], $settings['editor']);
+            $sort = function ($a) use (&$sort) {
+                if (is_array($a)) {
+                    ksort($a);
+                    foreach ($a as $k => $v) {
+                        $a[$k] = $sort($v);
+                    }
+                }
+                return $a;
+            };
+            $json = wp_json_encode($sort($settings));
+            return is_string($json) ? $json : '';
+        }
+
+        /**
+         * A new element of a patch: a heading or a text widget with an id the tree does not have, its text clean, its look
+         * none or the look of a widget of the same kind in this post. '' or the reason
+         * @param mixed $el
+         * @param array<string, array{0: array<mixed>, 1: int}> $map
+         * @param array<string, bool> $looks "type look" of the widgets of the post
+         * @return string
+         */
+        private function elNewWidget($el, $map, $looks)
+        {
+            if (!is_array($el)) {
+                return 'not_element';
+            }
+            $keys = array_keys($el);
+            sort($keys);
+            if (($keys !== ['elType', 'elements', 'id', 'settings', 'widgetType']) && ($keys !== ['elType', 'elements', 'id', 'isInner', 'settings', 'widgetType'])) {
+                return 'fields';
+            }
+            $id = is_string($el['id']) ? $el['id'] : '';
+            if (!preg_match('/^[0-9a-f]{7}$/', $id) || isset($map[$id])) {
+                return 'id';
+            }
+            if (($el['elType'] !== 'widget') || ($el['elements'] !== []) || (isset($el['isInner']) && !is_bool($el['isInner'])) || !is_array($el['settings'])) {
+                return 'fields';
+            }
+            $type = is_string($el['widgetType']) ? $el['widgetType'] : '';
+            $s = $el['settings'];
+            if ($type === 'heading') {
+                $title = (isset($s['title']) && is_string($s['title'])) ? $s['title'] : '';
+                $size = (isset($s['header_size']) && is_string($s['header_size'])) ? $s['header_size'] : '';
+                if (($title === '') || !in_array($size, ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'], true) || isset($s['editor'])) {
+                    return 'heading';
+                }
+                if (!$this->patchPieceClean($title) || (strpos($title, '<img') !== false)) {
+                    return 'piece_cleaned';
+                }
+            } elseif ($type === 'text-editor') {
+                $text = (isset($s['editor']) && is_string($s['editor'])) ? $s['editor'] : '';
+                if (($text === '') || (strlen($text) > self::OP_MAX_PIECE) || !preg_match('//u', $text) || isset($s['title']) || isset($s['header_size'])) {
+                    return 'text';
+                }
+                if (!$this->patchPieceClean($text)) {
+                    return 'piece_cleaned';
+                }
+                if (!$this->patchImagesLocal($text)) {
+                    return 'foreign_image';
+                }
+            } else {
+                return 'type';
+            }
+            $look = $this->elLook($s, $type);
+            if (($look !== '[]') && !isset($looks[$type . ' ' . $look])) {
+                return 'look';
+            }
+            return '';
+        }
+
+        /**
+         * Puts $put in place of the siblings $ids (or right after the element $ids[0] when $after), wherever they stand
+         * @param array<mixed> $list
+         * @param array<int, string> $ids
+         * @param array<int, mixed> $put
+         * @param bool $after
+         * @return array{0: array<mixed>, 1: int} the new list, 1 - done, 0 - not found, -1 - the ids are not siblings in order
+         */
+        private function elSplice($list, $ids, $put, $after)
+        {
+            $n = count($list);
+            for ($i = 0; $i < $n; $i++) {
+                $el = isset($list[$i]) ? $list[$i] : null;
+                if (!is_array($el)) {
+                    continue;
+                }
+                if (isset($el['id']) && ($el['id'] === $ids[0])) {
+                    for ($k = 1; $k < count($ids); $k++) {
+                        $next = isset($list[$i + $k]) ? $list[$i + $k] : null;
+                        if (!is_array($next) || !isset($next['id']) || ($next['id'] !== $ids[$k])) {
+                            return [$list, -1];
+                        }
+                    }
+                    array_splice($list, $after ? $i + 1 : $i, $after ? 0 : count($ids), $put);
+                    return [$list, 1];
+                }
+                if (isset($el['elements']) && is_array($el['elements']) && (array_values($el['elements']) === $el['elements'])) {
+                    list($sub, $found) = $this->elSplice($el['elements'], $ids, $put, $after);
+                    if ($found !== 0) {
+                        $el['elements'] = $sub;
+                        $list[$i] = $el;
+                        return [$list, $found];
+                    }
+                }
+            }
+            return [$list, 0];
+        }
+
+        /**
+         * Sets the HTML of the text widget $id
+         * @param array<mixed> $list
+         * @param string $id
+         * @param string $html
+         * @return array{0: array<mixed>, 1: bool}
+         */
+        private function elSetText($list, $id, $html)
+        {
+            foreach ($list as $i => $el) {
+                if (!is_array($el)) {
+                    continue;
+                }
+                if (isset($el['id']) && ($el['id'] === $id)) {
+                    $el['settings']['editor'] = $html;
+                    $list[$i] = $el;
+                    return [$list, true];
+                }
+                if (isset($el['elements']) && is_array($el['elements'])) {
+                    list($sub, $found) = $this->elSetText($el['elements'], $id, $html);
+                    if ($found) {
+                        $el['elements'] = $sub;
+                        $list[$i] = $el;
+                        return [$list, true];
+                    }
+                }
+            }
+            return [$list, false];
+        }
+
+        /**
+         * The operations of a patch applied to the tree. Each names elements of the tree as it is now:
+         *   {"op":"replace","ids":[...],"put":[...]} - siblings in order are replaced by the elements of put;
+         *   {"op":"after","id":"...","put":[...]} - the elements of put go right after the element;
+         *   {"op":"html","id":"...","base_sha256":"...","edits":[{at,cut,put}]} - edits of the HTML of one text widget,
+         *   as patch_post does them on post_content.
+         * An element of put is either one of the elements this "replace" takes away, exactly as it is (kept), or a new
+         * heading or text widget (elNewWidget()). An element is touched by one operation at most.
+         * Returns [the new tree, '', ''] or [[], error, detail]
+         * @param string $json
+         * @param array<mixed> $tree
+         * @return array{0: array<mixed>, 1: string, 2: string}
+         */
+        private function elApply($json, $tree)
+        {
+            $ops = json_decode($json, true);
+            if (!is_array($ops) || (count($ops) === 0) || (count($ops) > self::OP_MAX_EDITS) || (array_keys($ops) !== range(0, count($ops) - 1))) {
+                return [[], 'bad_ops', 'list'];
+            }
+            $map = [];
+            $this->elIndex($tree, $map);
+            $looks = [];
+            foreach ($map as $item) {
+                $el = $item[0];
+                if (isset($el['widgetType']) && is_string($el['widgetType']) && in_array($el['widgetType'], ['heading', 'text-editor'], true)) {
+                    $looks[$el['widgetType'] . ' ' . $this->elLook(isset($el['settings']) ? $el['settings'] : [], $el['widgetType'])] = true;
+                }
+            }
+            $touched = [];
+            $new_ids = [];
+            foreach ($ops as $n => $op) {
+                $kind = is_array($op) && isset($op['op']) && is_string($op['op']) ? $op['op'] : '';
+                if ($kind === 'html') {
+                    $id = (isset($op['id']) && is_string($op['id'])) ? $op['id'] : '';
+                    $base = (isset($op['base_sha256']) && is_string($op['base_sha256'])) ? $op['base_sha256'] : '';
+                    if (!isset($map[$id]) || ($map[$id][1] !== 1) || isset($touched[$id]) || !isset($op['edits']) || !is_array($op['edits'])) {
+                        return [[], 'bad_ops', 'op ' . $n];
+                    }
+                    $el = $map[$id][0];
+                    $html = (isset($el['widgetType'], $el['settings']['editor']) && ($el['widgetType'] === 'text-editor') && is_string($el['settings']['editor']))
+                        ? $el['settings']['editor'] : null;
+                    if (!is_string($html)) {
+                        return [[], 'bad_ops', 'op ' . $n . ' not a text widget'];
+                    }
+                    if (hash('sha256', $html) !== $base) {
+                        return [[], 'version_mismatch', 'op ' . $n];
+                    }
+                    $edits_json = wp_json_encode($op['edits']);
+                    list($edits, $error, $index) = $this->patchEdits(is_string($edits_json) ? $edits_json : '', $html);
+                    if ($error !== '') {
+                        return [[], 'bad_ops', 'op ' . $n . ' edit ' . $index];
+                    }
+                    foreach ($edits as $e) {
+                        if (!$this->patchPieceClean($e['put'])) {
+                            return [[], 'piece_cleaned', 'op ' . $n . ' edit ' . $e['i']];
+                        }
+                        if (!$this->patchImagesLocal($e['put'])) {
+                            return [[], 'foreign_image', 'op ' . $n . ' edit ' . $e['i']];
+                        }
+                        $html = substr($html, 0, $e['at']) . $e['put'] . substr($html, $e['at'] + $e['cut']);
+                    }
+                    list($tree, $found) = $this->elSetText($tree, $id, $html);
+                    if (!$found) {
+                        return [[], 'bad_ops', 'op ' . $n];
+                    }
+                    $touched[$id] = true;
+                    continue;
+                }
+                if ((($kind !== 'replace') && ($kind !== 'after')) || !isset($op['put']) || !is_array($op['put'])
+                    || (count($op['put']) === 0) || (array_keys($op['put']) !== range(0, count($op['put']) - 1))
+                ) {
+                    return [[], 'bad_ops', 'op ' . $n];
+                }
+                $given = [];
+                if ($kind === 'replace') {
+                    $given = (isset($op['ids']) && is_array($op['ids'])) ? array_values($op['ids']) : [];
+                } elseif (isset($op['id'])) {
+                    $given = [$op['id']];
+                }
+                if ((count($given) === 0) || (count($given) > 500)) {
+                    return [[], 'bad_ops', 'op ' . $n];
+                }
+                $ids = [];
+                $taken = [];
+                foreach ($given as $id) {
+                    if (!is_string($id) || !isset($map[$id]) || ($map[$id][1] !== 1) || isset($touched[$id]) || isset($taken[$id])) {
+                        return [[], 'bad_ops', 'op ' . $n . ' id'];
+                    }
+                    $ids[] = $id;
+                    $taken[$id] = $map[$id][0];
+                }
+                $put = array_values($op['put']);
+                foreach ($put as $k => $el) {
+                    $pid = (is_array($el) && isset($el['id']) && is_string($el['id'])) ? $el['id'] : '';
+                    if (($kind === 'replace') && isset($taken[$pid])) {
+                        // an element this replace takes away, put back exactly as it was
+                        if ($el !== $taken[$pid]) {
+                            return [[], 'bad_piece', 'op ' . $n . ' put ' . $k . ' kept element changed'];
+                        }
+                        unset($taken[$pid]);
+                        $touched[$pid] = true;
+                        continue;
+                    }
+                    $why = isset($new_ids[$pid]) ? 'id' : $this->elNewWidget($el, $map, $looks);
+                    if ($why !== '') {
+                        $error = in_array($why, ['piece_cleaned', 'foreign_image'], true) ? $why : 'bad_piece';
+                        return [[], $error, 'op ' . $n . ' put ' . $k . ' ' . $why];
+                    }
+                    $new_ids[$pid] = true;
+                }
+                foreach ($ids as $id) {
+                    $touched[$id] = true;
+                }
+                list($tree, $found) = $this->elSplice($tree, $ids, $put, $kind === 'after');
+                if ($found !== 1) {
+                    return [[], 'bad_ops', 'op ' . $n . (($found < 0) ? ' not siblings' : ' not found')];
+                }
+            }
+            return [$tree, '', ''];
+        }
+
+        /**
+         * Writes the tree as the editor of Elementor saves it for an administrator (the string as it is, then
+         * DB::save_plain_text() for post_content), with the cleaning filters of WordPress off for the save of post_content
+         * (as patch_post: without a logged-in user WordPress would clean the whole text), then drops what Elementor keeps
+         * of the old tree: the CSS of the post, the cache of its elements and the list of its assets (each is made again
+         * at the next view). $content: a post_content to put back byte for byte (the restore), null - Elementor makes it.
+         * @param int $post_id
+         * @param string $tree
+         * @param string|null $content
+         * @return void
+         */
+        private function elWrite($post_id, $tree, $content)
+        {
+            global $wpdb;
+            // straight into the row, as the string is: update_metadata() would pass it through the sanitize callback Elementor
+            // registers for _elementor_data (Elementor 4: wp_kses over the whole tree and a new JSON string when the user
+            // lacks unfiltered_html, and a webhook has no user), which changes the parts of the tree we did not touch. The new
+            // pieces were checked by the cleaning of update_post first (elApply()), as patch_post does it
+            $written = $wpdb->update($wpdb->postmeta, ['meta_value' => $tree], ['post_id' => $post_id, 'meta_key' => self::EL_DATA_META]);
+            wp_cache_delete($post_id, 'post_meta');
+            if ($written === false) {
+                throw new \RuntimeException('meta_not_written');
+            }
+            if (is_null($content)) {
+                $db = $this->elDb();
+                if (!is_object($db) || !method_exists($db, 'save_plain_text')) {
+                    throw new \RuntimeException('elementor_old');
+                }
+                $this->withRawSave(function () use ($db, $post_id) {
+                    $db->save_plain_text($post_id);
+                    return true;
+                });
+            } else {
+                $row = $this->opPostRow($post_id);
+                if (is_array($row)) {
+                    $this->opSave($post_id, ['post_content' => $content, 'post_title' => $row['post_title'], 'post_excerpt' => $row['post_excerpt']], true);
+                }
+            }
+            try {
+                $create = [self::EL_CSS_CLASS, 'create'];
+                $css = is_callable($create) ? call_user_func($create, $post_id) : null;
+                if (is_object($css) && method_exists($css, 'delete')) {
+                    $css->delete();
+                }
+            } catch (\Throwable $e) {
+                delete_post_meta($post_id, '_elementor_css');
+            }
+            delete_post_meta($post_id, '_elementor_element_cache');
+            delete_post_meta($post_id, '_elementor_page_assets');
+            clean_post_cache($post_id);
+        }
+
+        /**
+         * Webhook action "patch_elementor": changes only the named elements of the tree of a published Elementor post,
+         * when the tree is still the version the operations were made for (base_sha256 = sha256 of the string of
+         * _elementor_data). The copy "before" (the tree and post_content) goes into the row of the key first. After the save
+         * the stored tree must be exactly the new one, and the title, excerpt and status the same; otherwise the copy
+         * "before" is put back and the answer is save_changed_other.
+         * @param array<mixed> $data
+         * @return array<string, mixed>
+         */
+        private function patchElementor($data)
+        {
+            $key = $this->opKey($data);
+            if ($key === '') {
+                return ['result' => 0, 'error' => 'bad_key'];
+            }
+            $this->opCleanUp();
+            $post_id = (isset($data['post_id']) && is_numeric($data['post_id'])) ? (int)$data['post_id'] : 0;
+            $record = ['t' => time(), 's' => 'started', 'a' => 'patch_elementor', 'since' => time(), 'post_id' => $post_id] + (is_array($data['_edit_guard'] ?? null) ? $data['_edit_guard'] : []);
+            if (!$this->opClaim($key, $record)) {
+                $old = $this->opRead($key);
+                return is_array($old) ? $this->opRepeat($old, 'patch_elementor') : ['result' => 0, 'error' => 'op_store_failed'];
+            }
+            $fail = function ($answer) use ($key, &$record) {
+                $record['s'] = 'failed';
+                $record['answer'] = $answer;
+                if (!isset($answer['restored']) || ($answer['restored'] === 1)) {
+                    unset($record['undo']);
+                }
+                $this->opWrite($key, $record);
+                return $answer;
+            };
+
+            $base = strtolower($this->changesParam($data, 'base_sha256'));
+            $json = (isset($data['ops_json']) && is_string($data['ops_json'])) ? $data['ops_json'] : '';
+            if (!preg_match('/^[0-9a-f]{64}$/', $base) || ($json === '')) {
+                return $fail(['result' => 0, 'error' => 'bad_request']);
+            }
+            $ready = $this->elReady();
+            if ($ready !== '') {
+                return $fail(['result' => 0, 'error' => $ready]);
+            }
+            list($row, $tree_raw, $error) = $this->elPost($post_id);
+            if (!is_array($row)) {
+                return $fail(['result' => 0, 'error' => $error]);
+            }
+            $current = hash('sha256', $tree_raw);
+            if ($current !== $base) {
+                return $fail(['result' => 0, 'error' => 'version_mismatch', 'current_sha256' => $current]);
+            }
+            $tree = json_decode($tree_raw, true);
+            if (!is_array($tree) || (array_values($tree) !== $tree)) {
+                return $fail(['result' => 0, 'error' => 'bad_ops', 'detail' => 'tree']);
+            }
+            list($new_tree, $error, $detail) = $this->elApply($json, $tree);
+            if ($error !== '') {
+                return $fail(['result' => 0, 'error' => $error, 'detail' => $detail]);
+            }
+            $new = wp_json_encode($new_tree);
+            if (!is_string($new) || ($new === '')) {
+                return $fail(['result' => 0, 'error' => 'bad_ops', 'detail' => 'encode']);
+            }
+            if (($new_tree === $tree) || ($new === $tree_raw)) {
+                return $fail(['result' => 0, 'error' => 'bad_ops', 'detail' => 'no_change']);
+            }
+            // the head (title, SEO title, description): only when head_json is given
+            $head = null;
+            if (isset($data['head_json'])) {
+                list($head, $error, $head_now) = $this->headPlan($data['head_json'], $post_id, $row);
+                if (!is_array($head)) {
+                    return $fail(($head_now !== '') ? ['result' => 0, 'error' => $error, 'current_head_sha256' => $head_now] : ['result' => 0, 'error' => $error]);
+                }
+            }
+
+            $content = $row['post_content'];
+            $after = hash('sha256', $new);
+            if (isset($data['expected_after']) && $data['expected_after'] !== $after) {
+                return $fail(['result'=>0,'error'=>'unexpected_result']);
+            }
+            $record['before_sha256'] = $current;
+            $record['after_sha256'] = $after;
+            $record['content_before_sha256'] = hash('sha256', $content);
+            $record['undo'] = ['data' => base64_encode($tree_raw), 'content' => base64_encode($content)];
+            if (is_array($head)) {
+                $record['undo']['head'] = ['title' => base64_encode($row['post_title']), 'seo_before' => $head['seo_before']];
+                $record['head'] = ['seo' => $head['seo'], 'title' => $head['title'], 'seo_after' => $head['seo_after']];
+            }
+            if (!$this->opWrite($key, $record)) {
+                return $fail(['result' => 0, 'error' => 'op_store_failed']);
+            }
+
+            $this->opTimeLimit();
+            $broke = '';
+            try {
+                if (is_array($head)) {
+                    $this->headWriteMeta($post_id, $head['seo_after']);
+                }
+                $this->elWrite($post_id, $new, null);
+                if (is_array($head) && ($head['title'] !== $row['post_title'])) {
+                    $this->headSetTitle($post_id, $head['title']);
+                }
+            } catch (\Throwable $e) {
+                $broke = 'exception';
+            }
+            $saved = $this->opPostRow($post_id);
+            $stored = $this->elData($post_id);
+            $same = ($broke === '') && is_array($saved) && ($stored === $new) && ($saved['post_status'] === 'publish')
+                && ($saved['post_title'] === (is_array($head) ? $head['title'] : $row['post_title'])) && ($saved['post_excerpt'] === $row['post_excerpt'])
+                && (get_post_meta($post_id, '_elementor_edit_mode', true) === 'builder')
+                && (!is_array($head) || $this->headMetaIs($post_id, $head['seo_after']));
+            if (!$same) {
+                if (is_array($head)) {
+                    try {
+                        $this->headWriteMeta($post_id, $this->headMetaBefore($head['seo_before']));
+                        $this->headSetTitle($post_id, $row['post_title']);
+                    } catch (\Throwable $e) {
+                        // the check below tells
+                    }
+                }
+                try {
+                    $this->elWrite($post_id, $tree_raw, $content);
+                } catch (\Throwable $e) {
+                    // the check below tells
+                }
+                $back = $this->opPostRow($post_id);
+                $restored = is_array($back) && ($back['post_content'] === $content) && ($this->elData($post_id) === $tree_raw)
+                    && (!is_array($head) || (($back['post_title'] === $row['post_title']) && $this->headMetaIs($post_id, $this->headMetaBefore($head['seo_before']))));
+                return $fail(['result' => 0, 'error' => 'save_changed_other', 'restored' => $restored ? 1 : 0]);
+            }
+
+            $record['content_after_sha256'] = hash('sha256', $saved['post_content']);
+            $record['s'] = 'done';
+            $record['answer'] = [
+                'result' => 1,
+                'post_id' => $post_id,
+                'before_sha256' => $current,
+                'after_sha256' => $after,
+                'content_after_sha256' => $record['content_after_sha256'],
+                'modified_gmt' => $saved['post_modified_gmt'],
+                'url' => get_permalink($post_id),
+                'op' => 'done',
+            ];
+            if (is_array($head)) {
+                $record['answer'] += $this->headDone($post_id);
+            }
+            $this->opWrite($key, $record);
+            return $record['answer'];
+        }
+
+        /**
+         * Webhook action "undo_elementor": puts back the copy "before" of a done patch_elementor (undo_of = its key): the
+         * tree and post_content byte for byte, only while the post is exactly as that patch left it (its tree and its
+         * post_content). No text from outside is taken. Run at most once per key; a patch is undone once.
+         * @param array<mixed> $data
+         * @return array<string, mixed>
+         */
+        private function undoElementor($data)
+        {
+            $key = $this->opKey($data);
+            $of = $this->opKey($data, 'undo_of');
+            if (($key === '') || ($of === '') || ($key === $of)) {
+                return ['result' => 0, 'error' => 'bad_key'];
+            }
+            $this->opCleanUp();
+            $record = ['t' => time(), 's' => 'started', 'a' => 'undo_elementor', 'since' => time(), 'undo_of' => $of, 'post_id' => 0] + (is_array($data['_edit_guard'] ?? null) ? $data['_edit_guard'] : []);
+            if (!$this->opClaim($key, $record)) {
+                $old = $this->opRead($key);
+                return is_array($old) ? $this->opRepeat($old, 'undo_elementor') : ['result' => 0, 'error' => 'op_store_failed'];
+            }
+            $fail = function ($answer) use ($key, &$record) {
+                $record['s'] = 'failed';
+                $record['answer'] = $answer;
+                $this->opWrite($key, $record);
+                return $answer;
+            };
+
+            $patch = $this->opRead($of);
+            if (!is_array($patch) || !isset($patch['a']) || ($patch['a'] !== 'patch_elementor')) {
+                return $fail(['result' => 0, 'error' => 'op_not_found']);
+            }
+            $this->opTouch($of);
+            if (isset($patch['s']) && ($patch['s'] === 'expired')) {
+                return $fail(['result' => 0, 'error' => 'undo_expired']);
+            }
+            if (!isset($patch['s']) || ($patch['s'] !== 'done') || !isset($patch['undo']) || !is_array($patch['undo'])) {
+                return $fail(['result' => 0, 'error' => 'op_not_done']);
+            }
+            if (!empty($patch['undone_by'])) {
+                return $fail(['result' => 0, 'error' => 'already_undone', 'undone_by' => $this->opStr($patch, 'undone_by')]);
+            }
+            $post_id = $this->opInt($patch, 'post_id');
+            $record['post_id'] = $post_id;
+            $tree = (string)base64_decode($this->opStr($patch['undo'], 'data'), true);
+            $content = (string)base64_decode($this->opStr($patch['undo'], 'content'), true);
+            $before_sha = $this->opStr($patch, 'before_sha256');
+            if ((hash('sha256', $tree) !== $before_sha) || (hash('sha256', $content) !== $this->opStr($patch, 'content_before_sha256'))) {
+                return $fail(['result' => 0, 'error' => 'op_broken']);
+            }
+            $ready = $this->elReady();
+            if ($ready !== '') {
+                return $fail(['result' => 0, 'error' => $ready]);
+            }
+            $row = $this->opPostRow($post_id);
+            if (!is_array($row) || in_array($row['post_status'], ['trash', 'auto-draft', 'inherit'], true)) {
+                return $fail(['result' => 0, 'error' => 'post_not_found']);
+            }
+            $stored = $this->elData($post_id);
+            $current = is_string($stored) ? hash('sha256', $stored) : '';
+            $done = function () use ($key, $of, $patch, $post_id, $before_sha, &$record) {
+                $patch['undone_by'] = $key;
+                $this->opWrite($of, $patch);
+                $record['s'] = 'done';
+                $record['answer'] = [
+                    'result' => 1,
+                    'post_id' => $post_id,
+                    'after_sha256' => $before_sha,
+                    'url' => get_permalink($post_id),
+                    'op' => 'done',
+                ];
+                $this->opWrite($key, $record);
+                return $record['answer'];
+            };
+            // a patch with a head: the title and the SEO meta it wrote go back too, only while they are what it wrote
+            $head = (isset($patch['head']) && is_array($patch['head'])) ? $patch['head'] : null;
+            $title_before = (is_array($head) && isset($patch['undo']['head']) && is_array($patch['undo']['head']))
+                ? (string)base64_decode($this->opStr($patch['undo']['head'], 'title'), true) : '';
+            $head_before = (is_array($head) && isset($patch['undo']['head']['seo_before']) && is_array($patch['undo']['head']['seo_before']))
+                ? $this->headMetaBefore($patch['undo']['head']['seo_before']) : [];
+            $head_after = (is_array($head) && isset($head['seo_after']) && is_array($head['seo_after'])) ? $head['seo_after'] : [];
+            if (($current === $before_sha) && ($row['post_content'] === $content)
+                && (!is_array($head) || (($row['post_title'] === $title_before) && $this->headMetaIs($post_id, $head_before)))) {
+                // already as before (put back by someone else): nothing to write
+                return $done();
+            }
+            if (($current !== $this->opStr($patch, 'after_sha256'))
+                || (hash('sha256', $row['post_content']) !== $this->opStr($patch, 'content_after_sha256'))
+                || (get_post_meta($post_id, '_elementor_edit_mode', true) !== 'builder')
+                || (is_array($head) && (($row['post_title'] !== $this->opStr($head, 'title')) || !$this->headMetaIs($post_id, $head_after)))
+            ) {
+                return $fail(['result' => 0, 'error' => 'changed_since', 'current_sha256' => $current]);
+            }
+            if ($row['post_status'] !== 'publish') {
+                return $fail(['result' => 0, 'error' => 'not_published']);
+            }
+
+            $this->opTimeLimit();
+            try {
+                if (is_array($head)) {
+                    // the title first: elWrite() puts post_content back with the title the post has then
+                    $this->headWriteMeta($post_id, $head_before);
+                    $this->headSetTitle($post_id, $title_before);
+                }
+                $this->elWrite($post_id, $tree, $content);
+            } catch (\Throwable $e) {
+                // the check below tells
+            }
+            $back = $this->opPostRow($post_id);
+            if (!is_array($back) || ($back['post_content'] !== $content) || ($this->elData($post_id) !== $tree)
+                || (is_array($head) && (($back['post_title'] !== $title_before) || !$this->headMetaIs($post_id, $head_before)))) {
+                return $fail(['result' => 0, 'error' => 'save_changed_other', 'restored' => 0]);
+            }
+            return $done();
+        }
+
+        /**
+         * The head of a post (1.17.0): the title of
+         * the post and, for the one SEO plugin that keeps them, its SEO title and meta description. Only Yoast SEO and Rank Math
+         * are known here; with neither of them, or with both active, the plugin does not know where the description lives and
+         * says so (seo ''). The old actions (post, update_post) keep writing the SEO fields their own way (PostMeta).
+         */
+        const HEAD_SEO = [
+            'yoast' => [['wordpress-seo/wp-seo.php', 'wordpress-seo-premium/wp-seo-premium.php'], '_yoast_wpseo_title', '_yoast_wpseo_metadesc'],
+            'rank_math' => [['seo-by-rank-math/rank-math.php'], 'rank_math_title', 'rank_math_description'],
+        ];
+        const HEAD_TITLE_MAX = 600; // bytes of a new title at most
+        const HEAD_SEO_MAX = 1000; // bytes of a new SEO title or description at most
+
+        /**
+         * The known SEO plugins that are active: [the one that keeps the head ('' - none or more than one), all active]
+         * @return array{0: string, 1: list<string>}
+         */
+        private function headSeoPlugin()
+        {
+            if (!function_exists('is_plugin_active')) {
+                include_once ABSPATH . 'wp-admin/includes/plugin.php';
+            }
+            $active = [];
+            foreach (self::HEAD_SEO as $name => $plugin) {
+                foreach ($plugin[0] as $file) {
+                    if (is_plugin_active($file)) {
+                        $active[] = $name;
+                        break;
+                    }
+                }
+            }
+            return [(count($active) === 1) ? $active[0] : '', $active];
+        }
+
+        /**
+         * The meta keys of the SEO title and the description of an SEO plugin: [title key, description key]
+         * @param string $seo
+         * @return array{0: string, 1: string}
+         */
+        private function headKeys($seo)
+        {
+            return isset(self::HEAD_SEO[$seo]) ? [self::HEAD_SEO[$seo][1], self::HEAD_SEO[$seo][2]] : ['', ''];
+        }
+
+        /**
+         * One meta value of a post as it is stored now ('' when there is none), read past the cache
+         * @param int $post_id
+         * @param string $key
+         * @return string
+         */
+        private function headMeta($post_id, $key)
+        {
+            wp_cache_delete($post_id, 'post_meta');
+            $v = get_post_meta($post_id, $key, true);
+            return is_scalar($v) ? (string)$v : '';
+        }
+
+        /**
+         * The head of a post now
+         * @param int $post_id
+         * @param array<string, string> $row opPostRow()
+         * @return array{title: string, seo: string, seo_plugins: list<string>, seo_title: string, seo_description: string}
+         */
+        private function headRead($post_id, $row)
+        {
+            list($seo, $active) = $this->headSeoPlugin();
+            list($kt, $kd) = $this->headKeys($seo);
+            return [
+                'title' => $row['post_title'],
+                'seo' => $seo,
+                'seo_plugins' => $active,
+                'seo_title' => ($seo === '') ? '' : $this->headMeta($post_id, $kt),
+                'seo_description' => ($seo === '') ? '' : $this->headMeta($post_id, $kd),
+            ];
+        }
+
+        /**
+         * The fingerprint of a head: the site sends it back with head_json, the edit goes only while the head is still this one
+         * @param array{title: string, seo: string, seo_title: string, seo_description: string} $head
+         * @return string
+         */
+        private function headSha($head)
+        {
+            return hash('sha256', (string)wp_json_encode([$head['title'], $head['seo'], $head['seo_title'], $head['seo_description']],
+                JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        }
+
+        /**
+         * Webhook action "get_head": the title of a post, the SEO plugin that keeps its SEO title and description (seo '' -
+         * not known: none of Yoast SEO and Rank Math, or both; seo_plugins says which are active), those two values ('' -
+         * not set: the plugin makes them from its template) and head_sha256 for head_json. Read only.
+         * @param array<mixed> $data
+         * @return array<string, mixed>
+         */
+        private function getHead($data)
+        {
+            $post_id = (isset($data['post_id']) && is_numeric($data['post_id'])) ? (int)$data['post_id'] : 0;
+            $row = ($post_id > 0) ? $this->opPostRow($post_id) : null;
+            if (!is_array($row) || !in_array($row['post_type'], $this->getPostTypes(), true)
+                || in_array($row['post_status'], ['trash', 'auto-draft', 'inherit'], true)) {
+                return ['result' => 0, 'error' => 'post_not_found'];
+            }
+            $head = $this->headRead($post_id, $row);
+            return [
+                'result' => 1,
+                'post_id' => $post_id,
+                'post_status' => $row['post_status'],
+                'title' => $head['title'],
+                'seo' => $head['seo'],
+                'seo_plugins' => $head['seo_plugins'],
+                'seo_title' => $head['seo_title'],
+                'seo_description' => $head['seo_description'],
+                'head_sha256' => $this->headSha($head),
+                // this plugin has the action patch_head (the head alone, without a change of the text)
+                'head_only' => 1,
+                'safe_actions' => 1,
+                'safe_protocol' => 2,
+                'safe_link' => 1,
+                'safe_patch' => $this->canLockEdit() && $row['post_status'] === 'publish' && $row['post_password'] === '' ? 1 : 0,
+                'body_sha256' => hash('sha256', $this->headText($post_id, $row)),
+            ];
+        }
+
+        /**
+         * Is a new value of the head plain text the site may write? One line, no tags, no spaces at the ends, not empty
+         * @param mixed $value
+         * @param int $max bytes
+         * @return bool
+         */
+        private function headTextOk($value, $max)
+        {
+            return is_string($value) && ($value !== '') && (strlen($value) <= $max) && (trim($value) === $value)
+                && !preg_match('/[<>\x00-\x1F\x7F]/', $value) && (preg_match('//u', $value) === 1);
+        }
+
+        /**
+         * The field head_json of patch_post / patch_elementor: {"was_sha256": <head_sha256 of get_head>, "title": <new title>
+         * or null, "seo_title": <new SEO title> or null, "seo_description": <new description> or null}; null - keep.
+         * [plan, '', ''] or [null, error, the head_sha256 of now when it differs]
+         * @param mixed $json
+         * @param int $post_id
+         * @param array<string, string> $row opPostRow()
+         * @return array{0: array{seo: string, title: string, seo_after: array<string, string>, seo_before: array<string, array{e: int, v: string}>}|null, 1: string, 2: string}
+         */
+        private function headPlan($json, $post_id, $row)
+        {
+            $plan = is_string($json) ? json_decode($json, true) : null;
+            if (!is_array($plan) || !isset($plan['was_sha256']) || !is_string($plan['was_sha256']) || !preg_match('/^[0-9a-f]{64}$/', $plan['was_sha256'])) {
+                return [null, 'bad_head', ''];
+            }
+            $now = $this->headRead($post_id, $row);
+            $sha = $this->headSha($now);
+            if ($sha !== $plan['was_sha256']) {
+                return [null, 'head_mismatch', $sha];
+            }
+            $title = isset($plan['title']) ? $plan['title'] : null;
+            if (!is_null($title) && !$this->headTextOk($title, self::HEAD_TITLE_MAX)) {
+                return [null, 'bad_head', ''];
+            }
+            $seo_after = [];
+            $seo_before = [];
+            list($kt, $kd) = $this->headKeys($now['seo']);
+            foreach (['seo_title' => $kt, 'seo_description' => $kd] as $field => $key) {
+                $value = isset($plan[$field]) ? $plan[$field] : null;
+                if (is_null($value)) {
+                    continue;
+                }
+                if ($now['seo'] === '') {
+                    return [null, 'no_seo_plugin', ''];
+                }
+                if (!$this->headTextOk($value, self::HEAD_SEO_MAX)) {
+                    return [null, 'bad_head', ''];
+                }
+                $seo_after[$key] = is_string($value) ? $value : '';
+                $seo_before[$key] = ['e' => metadata_exists('post', $post_id, $key) ? 1 : 0, 'v' => $now[$field]];
+            }
+            if (is_null($title) && (count($seo_after) === 0)) {
+                return [null, 'bad_head', ''];
+            }
+            return [[
+                'seo' => $now['seo'],
+                'title' => is_string($title) ? $title : $row['post_title'],
+                'seo_after' => $seo_after,
+                'seo_before' => $seo_before,
+            ], '', ''];
+        }
+
+        /**
+         * Writes SEO meta values exactly as given: [key => value]; a value null deletes the key
+         * @param int $post_id
+         * @param array<string, string|null> $values
+         * @return void
+         */
+        private function headWriteMeta($post_id, $values)
+        {
+            foreach ($values as $key => $value) {
+                if (is_null($value)) {
+                    delete_post_meta($post_id, $key);
+                } else {
+                    update_post_meta($post_id, $key, wp_slash($value));
+                }
+            }
+            wp_cache_delete($post_id, 'post_meta');
+        }
+
+        /**
+         * The copy "before" of the SEO meta as headWriteMeta() takes it (a key that was not there is deleted again)
+         * @param array<mixed> $before [key => {e, v}]
+         * @return array<string, string|null>
+         */
+        private function headMetaBefore($before)
+        {
+            $out = [];
+            foreach ($before as $key => $was) {
+                $out[(string)$key] = (is_array($was) && !empty($was['e'])) ? $this->opStr($was, 'v') : null;
+            }
+            return $out;
+        }
+
+        /**
+         * Are the SEO meta values of a post exactly these? (null and '' - no value)
+         * @param int $post_id
+         * @param array<mixed> $values [key => value or null]
+         * @return bool
+         */
+        private function headMetaIs($post_id, $values)
+        {
+            foreach ($values as $key => $value) {
+                if ($this->headMeta($post_id, (string)$key) !== (is_scalar($value) ? (string)$value : '')) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * Sets only the title of a post (the Elementor actions: their tree and post_content are written by elWrite()), with
+         * the cleaning filters off as every save of these actions
+         * @param int $post_id
+         * @param string $title
+         * @return void
+         */
+        private function headSetTitle($post_id, $title)
+        {
+            $this->withRawSave(function () use ($post_id, $title) {
+                return wp_update_post(wp_slash(['ID' => $post_id, 'post_title' => $title]), true);
+            });
+            clean_post_cache($post_id);
+        }
+
+        /**
+         * The answer fields of a done edit with a head: head 1 and the fingerprint of the head now
+         * @param int $post_id
+         * @return array{head: int, head_sha256: string}
+         */
+        private function headDone($post_id)
+        {
+            $row = $this->opPostRow($post_id);
+            return ['head' => 1, 'head_sha256' => is_array($row) ? $this->headSha($this->headRead($post_id, $row)) : ''];
+        }
+
+        /**
+         * The text a visitor of a post reads, as the careful edits fingerprint it: the string of _elementor_data for a
+         * post made in Elementor, post_content for every other post
+         * @param int $post_id
+         * @param array<string, string> $row opPostRow()
+         * @return string
+         */
+        private function headText($post_id, $row)
+        {
+            if (get_post_meta($post_id, '_elementor_edit_mode', true) === 'builder') {
+                $tree = $this->elData($post_id);
+                if (is_string($tree) && ($tree !== '')) {
+                    return $tree;
+                }
+            }
+            return $row['post_content'];
+        }
+
+        /**
+         * Writes SEO meta values and the title of a post and saves the post with the text it has, so the SEO plugin and
+         * the page cache of the site read the head again. True when the stored head is exactly the given one and nothing
+         * else of the post changed: post_content, the tree of Elementor, the excerpt, the status.
+         * @param int $post_id
+         * @param array<string, string> $row opPostRow() before the write
+         * @param string $title
+         * @param array<string, string|null> $meta
+         * @return bool
+         */
+        private function headOnlyWrite($post_id, $row, $title, $meta)
+        {
+            $tree = $this->elData($post_id);
+            try {
+                $this->headWriteMeta($post_id, $meta);
+                $this->headSetTitle($post_id, $title);
+            } catch (\Throwable $e) {
+                return false;
+            }
+            $saved = $this->opPostRow($post_id);
+            return is_array($saved) && ($saved['post_title'] === $title) && ($saved['post_content'] === $row['post_content'])
+                && ($saved['post_excerpt'] === $row['post_excerpt']) && ($saved['post_status'] === $row['post_status'])
+                && ($this->elData($post_id) === $tree) && $this->headMetaIs($post_id, $meta);
+        }
+
+        /**
+         * Puts a post back after a failed headOnlyWrite(): the SEO meta, the title, and the text and the tree of
+         * Elementor byte for byte if a filter of the site changed them on the save. True when all of it is as before.
+         * @param int $post_id
+         * @param array<string, string> $row opPostRow() before the write
+         * @param string|null $tree elData() before the write
+         * @param array<string, string|null> $meta the SEO meta before the write
+         * @return bool
+         */
+        private function headOnlyRestore($post_id, $row, $tree, $meta)
+        {
+            global $wpdb;
+            $before = ['post_content' => $row['post_content'], 'post_title' => $row['post_title'], 'post_excerpt' => $row['post_excerpt']];
+            try {
+                $this->headWriteMeta($post_id, $meta);
+                $this->opSave($post_id, $before, true);
+                if (is_string($tree) && ($this->elData($post_id) !== $tree)) {
+                    $wpdb->update($wpdb->postmeta, ['meta_value' => $tree], ['post_id' => $post_id, 'meta_key' => self::EL_DATA_META]);
+                    wp_cache_delete($post_id, 'post_meta');
+                }
+            } catch (\Throwable $e) {
+                // the check below tells
+            }
+            $back = $this->opPostRow($post_id);
+            return is_array($back) && $this->opSame($back, $before) && ($this->elData($post_id) === $tree) && $this->headMetaIs($post_id, $meta);
+        }
+
+        /**
+         * Webhook action "patch_head": changes only the head of a published post - its title and, with Yoast SEO or Rank
+         * Math, its SEO title and meta description (head_json, as patch_post takes it) - and not one byte of its text.
+         * For a post whose text cannot be edited part by part (columns of Elementor, another page builder) and for a
+         * change that needs no new text. base_sha256 is the sha256 of the text the change was made for (headText()): a
+         * post that changed since is not touched. The copy "before" of the title and the meta goes into the row of the
+         * key first; undo_patch puts it back.
+         * @param array<mixed> $data
+         * @return array<string, mixed>
+         */
+        private function patchHead($data)
+        {
+            $key = $this->opKey($data);
+            if ($key === '') {
+                return ['result' => 0, 'error' => 'bad_key'];
+            }
+            $this->opCleanUp();
+            $post_id = (isset($data['post_id']) && is_numeric($data['post_id'])) ? (int)$data['post_id'] : 0;
+            $record = ['t' => time(), 's' => 'started', 'a' => 'patch_head', 'since' => time(), 'post_id' => $post_id] + (is_array($data['_edit_guard'] ?? null) ? $data['_edit_guard'] : []);
+            if (!$this->opClaim($key, $record)) {
+                $old = $this->opRead($key);
+                return is_array($old) ? $this->opRepeat($old, 'patch_head') : ['result' => 0, 'error' => 'op_store_failed'];
+            }
+            $fail = function ($answer) use ($key, &$record) {
+                $record['s'] = 'failed';
+                $record['answer'] = $answer;
+                if (!isset($answer['restored']) || ($answer['restored'] === 1)) {
+                    // the post is as before: no copy to keep (a failed restore keeps it for a person)
+                    unset($record['undo']);
+                }
+                $this->opWrite($key, $record);
+                return $answer;
+            };
+
+            $base = strtolower($this->changesParam($data, 'base_sha256'));
+            if (!preg_match('/^[0-9a-f]{64}$/', $base) || !isset($data['head_json'])) {
+                return $fail(['result' => 0, 'error' => 'bad_request']);
+            }
+            // a published post without a password, made in any editor: its text is not touched
+            $row = ($post_id > 0) ? $this->opPostRow($post_id) : null;
+            if (!is_array($row) || !in_array($row['post_type'], $this->getPostTypes(), true)) {
+                return $fail(['result' => 0, 'error' => 'post_not_found']);
+            }
+            if ($row['post_status'] !== 'publish') {
+                return $fail(['result' => 0, 'error' => 'not_published']);
+            }
+            if ($row['post_password'] !== '') {
+                return $fail(['result' => 0, 'error' => 'password']);
+            }
+            $current = hash('sha256', $this->headText($post_id, $row));
+            if ($current !== $base) {
+                return $fail(['result' => 0, 'error' => 'version_mismatch', 'current_sha256' => $current]);
+            }
+            list($head, $error, $head_now) = $this->headPlan($data['head_json'], $post_id, $row);
+            if (!is_array($head)) {
+                return $fail(($head_now !== '') ? ['result' => 0, 'error' => $error, 'current_head_sha256' => $head_now] : ['result' => 0, 'error' => $error]);
+            }
+            $before = $this->headMetaBefore($head['seo_before']);
+            if (($head['title'] === $row['post_title']) && $this->headMetaIs($post_id, $head['seo_after'])) {
+                return $fail(['result' => 0, 'error' => 'bad_head', 'reason' => 'no_change']);
+            }
+
+            $record['before_sha256'] = $current;
+            if (isset($data['expected_after']) && $data['expected_after'] !== $current) {
+                return $fail(['result'=>0,'error'=>'unexpected_result']);
+            }
+            $record['after_sha256'] = $current;
+            $record['undo'] = [
+                'title' => base64_encode($row['post_title']),
+                'head' => ['seo_before' => $head['seo_before']],
+            ];
+            $record['head'] = ['seo' => $head['seo'], 'title' => $head['title'], 'seo_after' => $head['seo_after']];
+            if (!$this->opWrite($key, $record)) {
+                return $fail(['result' => 0, 'error' => 'op_store_failed']);
+            }
+
+            $this->opTimeLimit();
+            $tree = $this->elData($post_id);
+            if (!$this->headOnlyWrite($post_id, $row, $head['title'], $head['seo_after'])) {
+                $restored = $this->headOnlyRestore($post_id, $row, $tree, $before);
+                return $fail(['result' => 0, 'error' => 'save_changed_other', 'restored' => $restored ? 1 : 0]);
+            }
+
+            $saved = $this->opPostRow($post_id);
+            $record['s'] = 'done';
+            $record['answer'] = [
+                'result' => 1,
+                'post_id' => $post_id,
+                'before_sha256' => $current,
+                'after_sha256' => $current,
+                'modified_gmt' => is_array($saved) ? $saved['post_modified_gmt'] : '',
+                'url' => get_permalink($post_id),
+                'op' => 'done',
+            ];
+            $record['answer'] += $this->headDone($post_id);
+            $this->opWrite($key, $record);
+            return $record['answer'];
+        }
+
+        /**
+         * The undo of a done patch_head (undo_patch with undo_of = its key): the title and the SEO meta go back to the
+         * copy "before", only while they are exactly what that patch wrote. The text of the post is not read for this and
+         * not touched. The answer of the undo; undoPatch() writes it into the row of the key $key.
+         * @param string $key
+         * @param string $of
+         * @param array<string, mixed> $patch the row of the patch_head
+         * @return array<string, mixed>
+         */
+        private function undoHead($key, $of, $patch)
+        {
+            $this->opTouch($of);
+            $state = $this->opStr($patch, 's');
+            if ($state === 'expired') {
+                return ['result' => 0, 'error' => 'undo_expired'];
+            }
+            $head = (isset($patch['head']) && is_array($patch['head'])) ? $patch['head'] : null;
+            $undo = (isset($patch['undo']) && is_array($patch['undo'])) ? $patch['undo'] : null;
+            if (($state !== 'done') || !is_array($head) || !is_array($undo) || !isset($undo['title'], $undo['head']) || !is_array($undo['head'])
+                || !isset($undo['head']['seo_before'], $head['seo_after']) || !is_array($undo['head']['seo_before']) || !is_array($head['seo_after'])
+            ) {
+                return ['result' => 0, 'error' => 'op_not_done'];
+            }
+            if (!empty($patch['undone_by'])) {
+                return ['result' => 0, 'error' => 'already_undone', 'undone_by' => $this->opStr($patch, 'undone_by')];
+            }
+            $post_id = $this->opInt($patch, 'post_id');
+            $title_before = (string)base64_decode($this->opStr($undo, 'title'), true);
+            $meta_before = $this->headMetaBefore($undo['head']['seo_before']);
+            $meta_after = [];
+            foreach ($head['seo_after'] as $k => $v) {
+                $meta_after[(string)$k] = is_scalar($v) ? (string)$v : '';
+            }
+            $row = $this->opPostRow($post_id);
+            if (!is_array($row) || in_array($row['post_status'], ['trash', 'auto-draft', 'inherit'], true)) {
+                return ['result' => 0, 'error' => 'post_not_found'];
+            }
+            $done = function () use ($key, $of, $patch, $post_id) {
+                $patch['undone_by'] = $key;
+                $this->opWrite($of, $patch);
+                return [
+                    'result' => 1,
+                    'post_id' => $post_id,
+                    'after_sha256' => $this->opStr($patch, 'before_sha256'),
+                    'url' => get_permalink($post_id),
+                    'op' => 'done',
+                ];
+            };
+            if (($row['post_title'] === $title_before) && $this->headMetaIs($post_id, $meta_before)) {
+                // already as before (put back by someone else): nothing to write
+                return $done();
+            }
+            if (($row['post_title'] !== $this->opStr($head, 'title')) || !$this->headMetaIs($post_id, $meta_after)) {
+                $now = $this->headRead($post_id, $row);
+                return ['result' => 0, 'error' => 'changed_since', 'current_head_sha256' => $this->headSha($now)];
+            }
+            if ($row['post_status'] !== 'publish') {
+                return ['result' => 0, 'error' => 'not_published'];
+            }
+
+            $this->opTimeLimit();
+            $tree = $this->elData($post_id);
+            if (!$this->headOnlyWrite($post_id, $row, $title_before, $meta_before)) {
+                // the text back as it was a moment ago if the save changed it; the head stays for a person to look at
+                $this->headOnlyRestore($post_id, $row, $tree, $meta_after);
+                return ['result' => 0, 'error' => 'save_changed_other', 'restored' => 0];
+            }
+            return $done();
         }
 
         /**
