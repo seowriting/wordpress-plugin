@@ -61,7 +61,8 @@ if (!class_exists('SEOWriting')) {
         public function __construct()
         {
 
-            set_exception_handler(function ($e) {
+            $previous = null;
+            $previous = set_exception_handler(function ($e) use (&$previous) {
                 $record = [
                     'type' => 'exceptionHandler',
                     'message' => $e->getMessage(),
@@ -85,6 +86,15 @@ if (!class_exists('SEOWriting')) {
                     ];
                 }
                 $this->writeLog($record);
+                // the error goes on as if this handler were not here: the site shows the error page of WordPress (HTTP 500)
+                // and writes its log. Swallowed here, a failure of any plugin was an empty page with HTTP 200
+                if (is_callable($previous)) {
+                    call_user_func($previous, $e);
+                    return;
+                }
+                // thrown again from the handler it is an uncaught error for PHP. No restore_exception_handler() here: PHP has
+                // already taken this handler off for the time of the call, and that would put it back, without an end
+                throw $e;
             });
 
             $this->plugin_slug = plugin_basename(__DIR__);
