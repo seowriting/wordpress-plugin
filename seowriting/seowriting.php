@@ -8,7 +8,7 @@
  * @wordpress-plugin
  * Plugin Name:       SEO WRITING
  * Description:       Create articles for SEO and AI Search, add internal links with semantic search, and auto-publish or schedule posts on WordPress.
- * Version:           1.17.0
+ * Version:           1.17.1
  * Author:            SEO WRITING
  * Author URI:        https://seowriting.ai/?utm_source=wp_plugin
  * License:           GPL-2.0 or later
@@ -20,6 +20,24 @@
 // If this file is called directly, abort.
 defined('WPINC') || exit;
 
+if (class_exists('SEOWriting')) {
+    // Another copy of the plugin is on, in a folder with another name (an archive that was unpacked by hand): WordPress does
+    // not update it, and this copy could not even be activated ("Cannot redeclare ..."). Loaded now only to be activated:
+    // the other copy is switched off without its deactivation hook, so the connection, kept in the options, stays
+    register_activation_hook(__FILE__, function () {
+        $others = [];
+        foreach ((array)get_option('active_plugins', []) as $file) {
+            if (is_string($file) && (basename($file) === 'seowriting.php') && ($file !== plugin_basename(__FILE__))) {
+                $others[] = $file;
+            }
+        }
+        if (count($others) > 0) {
+            deactivate_plugins($others, true);
+        }
+    });
+    return;
+}
+
 include_once __DIR__ . '/utils.php';
 
 if (!class_exists('SEOWriting')) {
@@ -27,7 +45,7 @@ if (!class_exists('SEOWriting')) {
     {
         public $plugin_slug;
         public $plugin_path;
-        public $version = '1.17.0';
+        public $version = '1.17.1';
         /**
          * @var \SEOWriting\APIClient|null
          */
@@ -47,6 +65,7 @@ if (!class_exists('SEOWriting')) {
         const SETTINGS_PLUGIN_NAME_KEY = 'seowriting_plugin_name';
         const SETTINGS_PLUGIN_VERSION_KEY = 'seowriting_plugin_version';
         const SETTINGS_ACTIVATION_REDIRECT = 'seowriting_activation_redirect';
+        const CRON_REPORT_VERSION = 'seowriting_report_version';
         const REST_VERSION = 1;
         const MB_ENCODING = 'UTF-8';
 
@@ -60,7 +79,8 @@ if (!class_exists('SEOWriting')) {
         public function __construct()
         {
 
-            set_exception_handler(function ($e) {
+            $previous = null;
+            $previous = set_exception_handler(function ($e) use (&$previous) {
                 $record = [
                     'type' => 'exceptionHandler',
                     'message' => $e->getMessage(),
@@ -84,6 +104,15 @@ if (!class_exists('SEOWriting')) {
                     ];
                 }
                 $this->writeLog($record);
+                // the error goes on as if this handler were not here: the site shows the error page of WordPress (HTTP 500)
+                // and writes its log. Swallowed here, a failure of any plugin was an empty page with HTTP 200
+                if (is_callable($previous)) {
+                    call_user_func($previous, $e);
+                    return;
+                }
+                // thrown again from the handler it is an uncaught error for PHP. No restore_exception_handler() here: PHP has
+                // already taken this handler off for the time of the call, and that would put it back, without an end
+                throw $e;
             });
 
             $this->plugin_slug = plugin_basename(__DIR__);
@@ -95,7 +124,7 @@ if (!class_exists('SEOWriting')) {
                 add_action('admin_init', [$this, 'redirectAfterActivation']);
 
                 register_deactivation_hook(__FILE__, [$this, 'deactivate']);
-                register_activation_hook(__FILE__, [$this, 'activate']);
+                register_activation_hook(__FILE__, [$this, 'onActivation']);
             }
 
             if (wp_doing_ajax()) {
@@ -116,6 +145,7 @@ if (!class_exists('SEOWriting')) {
             add_action('plugins_loaded', [$this, 'onPluginsLoaded']);
 
             add_action('init', [$this, 'onInit']);
+            add_action(self::CRON_REPORT_VERSION, [$this, 'reportVersion']);
         }
 
         public function onPluginsLoaded()
@@ -127,6 +157,19 @@ if (!class_exists('SEOWriting')) {
                 $form = new \SEOWriting\SettingsForm($this);
                 $form->rename_plugin($pluginName);
             }
+        }
+
+        /**
+         * WordPress calls the activation hook with one argument, "for the whole network": false for a usual site. Given to
+         * activate() as $redirect it switched the redirect to the settings page off
+         * @param mixed $network_wide
+         * @return void
+         */
+        public function onActivation($network_wide = false)
+        {
+            // several plugins activated at once, a request without a browser: nobody is taken to our page
+            $alone = !isset($_GET['activate-multi']) && !(isset($_POST['checked']) && is_array($_POST['checked']) && (count($_POST['checked']) > 1));
+            $this->activate(!$network_wide && $alone && !wp_doing_ajax() && !$this->isConnected());
         }
 
         public function activate($redirect = true)
@@ -141,6 +184,11 @@ if (!class_exists('SEOWriting')) {
         public function redirectAfterActivation()
         {
             if (is_network_admin() || !get_option(self::SETTINGS_ACTIVATION_REDIRECT)) {
+                return;
+            }
+            // admin_init runs for admin-ajax.php and admin-post.php too, also without a user: a request of SEO WRITING that comes
+            // there right after the activation got this redirect instead of its answer
+            if (wp_doing_ajax() || !current_user_can('manage_options')) {
                 return;
             }
 
@@ -181,7 +229,7 @@ if (!class_exists('SEOWriting')) {
 
             $filename = $options['filename'];
             $tmpDir = sys_get_temp_dir() . '/' . uniqid('seowriting_');
-            $fs = seowriting_get_filesystem();
+            $fs = seowriting_util_get_filesystem();
             $fs->mkdir($tmpDir);
             $newDir = $tmpDir . '/' . $pluginName;
             $zip = new ZipArchive();
@@ -193,10 +241,10 @@ if (!class_exists('SEOWriting')) {
                 $result = new ZipArchive();
                 if ($result->open($resultFile, ZipArchive::CREATE | ZipArchive::OVERWRITE)) {
                     $result->addEmptyDir($pluginName);
-                    seowriting_add_file_to_zip($newDir, $result, $pluginName);
+                    seowriting_util_add_file_to_zip($newDir, $result, $pluginName);
                     $result->close();
                     copy($resultFile, $filename);
-                    seowriting_delete_dir($tmpDir);
+                    seowriting_util_delete_dir($tmpDir);
                 }
             }
         }
@@ -233,11 +281,42 @@ if (!class_exists('SEOWriting')) {
         public function onInit()
         {
             if (!get_option(self::SETTINGS_INIT)) {
+                $this->afterOtherUpdate();
                 return;
             }
             delete_option(self::SETTINGS_INIT);
             $this->activate(false);
             $this->getAPIClient()->update($this->version);
+        }
+
+        /**
+         * The files were replaced without the button "Update now": an automatic update, "Upload plugin -> Replace current",
+         * WP-CLI, a copy over SFTP. onUpdate() does not hear these, and with the old files style.css (made by activate())
+         * is gone: Super Page articles lost their look. The version kept in the options tells it. SEO WRITING gets the new
+         * version from WP-Cron: this runs at the request of a visitor, who must not wait for our server
+         * @return void
+         */
+        private function afterOtherUpdate()
+        {
+            /** @phpstan-ignore-next-line */
+            if ((string)get_option(self::SETTINGS_PLUGIN_VERSION_KEY) === $this->version) {
+                return;
+            }
+            $this->activate(false);
+            if ($this->isConnected() && !wp_next_scheduled(self::CRON_REPORT_VERSION)) {
+                wp_schedule_single_event(time(), self::CRON_REPORT_VERSION);
+            }
+        }
+
+        /**
+         * WP-Cron, after afterOtherUpdate()
+         * @return void
+         */
+        public function reportVersion()
+        {
+            if ($this->isConnected()) {
+                $this->getAPIClient()->update($this->version);
+            }
         }
 
         /**
@@ -606,10 +685,10 @@ if (!class_exists('SEOWriting')) {
                         if (function_exists('get_plugins')) {
                             foreach (get_plugins() as $pluginFile => $settings) {
                                 $plugins[] = [
-                                    'name' => seowriting_escape(explode('/', $pluginFile)[0]),
-                                    'version' => seowriting_escape($settings['Version']),
+                                    'name' => seowriting_util_escape(explode('/', $pluginFile)[0]),
+                                    'version' => seowriting_util_escape($settings['Version']),
                                     'active' => is_plugin_active($pluginFile),
-                                    'author_uri' => seowriting_escape($settings['AuthorURI'])
+                                    'author_uri' => seowriting_util_escape($settings['AuthorURI'])
                                 ];
                             }
                         }
@@ -619,13 +698,13 @@ if (!class_exists('SEOWriting')) {
                             'stat' => [
                                 'engine' => [
                                     'name' => 'wordpress',
-                                    'version' => seowriting_escape(get_bloginfo('version')),
+                                    'version' => seowriting_util_escape(get_bloginfo('version')),
                                 ],
                                 'php' => [
-                                    'version' => seowriting_escape(PHP_VERSION),
+                                    'version' => seowriting_util_escape(PHP_VERSION),
                                 ],
                                 'web_server' => [
-                                    'name' => seowriting_escape(isset($_SERVER['SERVER_SOFTWARE']) ? $_SERVER['SERVER_SOFTWARE'] : 'Unknown'),
+                                    'name' => seowriting_util_escape(isset($_SERVER['SERVER_SOFTWARE']) ? $_SERVER['SERVER_SOFTWARE'] : 'Unknown'),
                                 ],
                                 'plugins' => $plugins,
                                 'theme' => [
@@ -839,10 +918,27 @@ if (!class_exists('SEOWriting')) {
 
         private function addStyles($content)
         {
-            if ((is_single() || is_page()) && get_post_meta((int)get_the_ID(), self::SETTINGS_GENERATOR_NAME_KEY, true) == self::SETTINGS_GENERATOR_NAME && is_readable($this->css_file)) {
-                $content = str_replace('styled-container', 'styled-container-' . md5((string)microtime(true)), '<style>' . $this->readCSS() . '</style>' . $content);
+            if ((is_single() || is_page()) && get_post_meta((int)get_the_ID(), self::SETTINGS_GENERATOR_NAME_KEY, true) == self::SETTINGS_GENERATOR_NAME) {
+                $css = $this->pageCSS();
+                if ($css !== '') {
+                    $content = str_replace('styled-container', 'styled-container-' . md5((string)microtime(true)), '<style>' . $css . '</style>' . $content);
+                }
             }
             return $content;
+        }
+
+        /**
+         * The CSS of our articles: style.css, and when it is not there (the folder of the plugin cannot be written) the copy
+         * in the options, then the CSS that comes with the plugin
+         * @return string
+         */
+        private function pageCSS()
+        {
+            if (is_readable($this->css_file)) {
+                return $this->readCSS();
+            }
+            $css = get_option(self::SETTINGS_CSS_KEY);
+            return (is_string($css) && ($css !== '')) ? $css : $this->readCSS();
         }
 
         public function onContent($content)
@@ -1293,7 +1389,7 @@ if (!class_exists('SEOWriting')) {
             if (in_array('category', get_object_taxonomies($post_type))) {
                 $new_post['post_category'] = array_map('intval', explode(',', isset($data['category']) ? sanitize_text_field($data['category']) : '0'));
             } else {
-                $ids = array_map('intval', explode(',', sanitize_text_field($data['category'])));
+                $ids = array_map('intval', explode(',', isset($data['category']) ? sanitize_text_field($data['category']) : '0'));
                 foreach ($ids as $id) {
                     $term = get_term($id);
                     if ($term instanceof \WP_Term) {
@@ -1370,7 +1466,7 @@ if (!class_exists('SEOWriting')) {
             @set_time_limit($maxExecutionTime);
 
             add_post_meta($post_id, self::SETTINGS_GENERATOR_NAME_KEY, self::SETTINGS_GENERATOR_NAME, true);
-            add_post_meta($post_id, self::SETTINGS_GENERATOR_PAGE_TYPE, isset($data['ct'])  ? seowriting_escape($data['ct']) : 'unk', true);
+            add_post_meta($post_id, self::SETTINGS_GENERATOR_PAGE_TYPE, isset($data['ct'])  ? seowriting_util_escape($data['ct']) : 'unk', true);
 
             return [
                 'result' => 1,
@@ -1670,7 +1766,8 @@ if (!class_exists('SEOWriting')) {
 
             delete_option(self::SETTINGS_CSS_KEY);
             if (intval(update_option(self::SETTINGS_CSS_KEY, $css)) === 1) {
-                file_put_contents($this->css_file, $css);
+                // a folder that cannot be written: pageCSS() takes the copy in the options
+                @file_put_contents($this->css_file, $css);
             } else {
                 return "cannot update css option";
             }
@@ -3309,6 +3406,11 @@ if (!class_exists('SEOWriting')) {
                 }
                 clean_post_cache($id);
                 wp_cache_delete($id, 'post_meta');
+                if ($finished && function_exists('wpsc_delete_post_cache')) {
+                    // WP Super Cache empties a post once a request, at its save, before our COMMIT: a visitor who came in
+                    // between put the old text back into the cache for half an hour
+                    wpsc_delete_post_cache($id);
+                }
             }
         }
 
@@ -4946,7 +5048,14 @@ if (!class_exists('SEOWriting')) {
 
         public function deactivate()
         {
+            if (defined('WP_UNINSTALL_PLUGIN') && (basename((string)WP_UNINSTALL_PLUGIN) === self::SEOWRITING_PHP)
+                && (dirname((string)WP_UNINSTALL_PLUGIN) !== basename(__DIR__))
+            ) {
+                // uninstall.php of another copy of the plugin calls this: the connection belongs to this copy now
+                return;
+            }
             delete_option(self::SETTINGS_ACTIVATION_REDIRECT);
+            wp_clear_scheduled_hook(self::CRON_REPORT_VERSION);
             if ($this->isConnected()) {
                 $this->disconnect();
             }
@@ -4964,7 +5073,7 @@ if (!class_exists('SEOWriting')) {
             if (!file_exists($this->log_file)) {
                 @file_put_contents($this->log_file, "<?php die(); ?>\n\n");
             }
-            @file_put_contents($this->log_file, seowriting_json_encode_unescaped($s) . "\n", FILE_APPEND);
+            @file_put_contents($this->log_file, seowriting_util_json_encode_unescaped($s) . "\n", FILE_APPEND);
         }
 
         /**

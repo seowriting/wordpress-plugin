@@ -3,6 +3,13 @@ if (!defined('WP_UNINSTALL_PLUGIN')) {
     exit;
 }
 
+// another copy of the plugin, in a folder with another name, is on and works with the same options: they are not touched
+foreach ((array)get_option('active_plugins', []) as $seowritingCopy) {
+    if (is_string($seowritingCopy) && (basename($seowritingCopy) === 'seowriting.php') && ($seowritingCopy !== WP_UNINSTALL_PLUGIN)) {
+        return;
+    }
+}
+
 include_once(__DIR__ . '/seowriting.php');
 SEOWriting::i()->deactivate();
 

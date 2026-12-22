@@ -55,7 +55,7 @@ class SettingsForm
             $this->plugin->version
         );
         wp_localize_script('seowriting-settings', 'ajax_var', array(
-            'nonce' => wp_create_nonce('ajax-nonce')
+            'nonce' => wp_create_nonce('seowriting-connection')
         ));
     }
 
@@ -193,7 +193,7 @@ class SettingsForm
     public function rename_plugin($new_name)
     {
         $file = __DIR__ . '/../seowriting.php';
-        $fs = seowriting_get_filesystem();
+        $fs = seowriting_util_get_filesystem();
         if (!is_readable($file) || !$fs->is_writable($file)) {
             return false;
         }
@@ -238,7 +238,8 @@ class SettingsForm
         $action = isset($_POST['aj']) && is_string($_POST['aj'])
             ? sanitize_text_field(wp_unslash($_POST['aj']))
             : '';
-        if (!isset($nonce) || !wp_verify_nonce($nonce, 'ajax-nonce') || empty($action)) {
+        // a nonce is not a permission: 'ajax-nonce' is a common name, a theme that prints it gave it to every signed-in visitor
+        if (!wp_verify_nonce($nonce, 'seowriting-connection') || empty($action) || !current_user_can('manage_options')) {
             exit();
         }
         $ret = [

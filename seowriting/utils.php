@@ -1,9 +1,11 @@
 <?php
+// The names differ from those of the versions up to 1.17.0 on purpose: an old copy of the plugin in a folder with another name
+// loads its own utils.php when WordPress deletes it, and the same names stopped that with "Cannot redeclare"
 
 /**
  * @return WP_Filesystem_Base
  */
-function seowriting_get_filesystem()
+function seowriting_util_get_filesystem()
 {
     static $filesystem = null;
 
@@ -17,7 +19,7 @@ function seowriting_get_filesystem()
     return $filesystem;
 }
 
-function seowriting_add_file_to_zip($dir, $zip, $rootPath = '')
+function seowriting_util_add_file_to_zip($dir, $zip, $rootPath = '')
 {
     $files = scandir($dir);
     if (!is_array($files)) {
@@ -31,14 +33,14 @@ function seowriting_add_file_to_zip($dir, $zip, $rootPath = '')
         $zipPath = $rootPath ? $rootPath . '/' . $file : $file;
         if (is_dir($filePath)) {
             $zip->addEmptyDir($zipPath);
-            seowriting_add_file_to_zip($filePath, $zip, $zipPath);
+            seowriting_util_add_file_to_zip($filePath, $zip, $zipPath);
         } else {
             $zip->addFile($filePath, $zipPath);
         }
     }
 }
 
-function seowriting_delete_dir($dirPath)
+function seowriting_util_delete_dir($dirPath)
 {
     if (!is_dir($dirPath)) {
         throw new InvalidArgumentException(esc_html($dirPath) . " must be a directory");
@@ -50,13 +52,13 @@ function seowriting_delete_dir($dirPath)
     if (is_array($files)) {
         foreach ($files as $file) {
             if (is_dir($file)) {
-                seowriting_delete_dir($file);
+                seowriting_util_delete_dir($file);
             } else {
                 wp_delete_file($file);
             }
         }
     }
-    $fs = seowriting_get_filesystem();
+    $fs = seowriting_util_get_filesystem();
     $fs->rmdir($dirPath);
 }
 
@@ -64,7 +66,7 @@ function seowriting_delete_dir($dirPath)
  * @param $payload
  * @return string
  */
-function seowriting_escape($payload)
+function seowriting_util_escape($payload)
 {
     return esc_html(sanitize_text_field($payload));
 }
@@ -73,7 +75,7 @@ function seowriting_escape($payload)
  * @param $payload mixed
  * @return string
  */
-function seowriting_json_encode_unescaped($payload)
+function seowriting_util_json_encode_unescaped($payload)
 {
     return (string)@json_encode($payload, JSON_UNESCAPED_UNICODE);
 }
