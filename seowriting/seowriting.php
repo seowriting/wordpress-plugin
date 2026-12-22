@@ -1371,7 +1371,7 @@ if (!class_exists('SEOWriting')) {
             if (in_array('category', get_object_taxonomies($post_type))) {
                 $new_post['post_category'] = array_map('intval', explode(',', isset($data['category']) ? sanitize_text_field($data['category']) : '0'));
             } else {
-                $ids = array_map('intval', explode(',', sanitize_text_field($data['category'])));
+                $ids = array_map('intval', explode(',', isset($data['category']) ? sanitize_text_field($data['category']) : '0'));
                 foreach ($ids as $id) {
                     $term = get_term($id);
                     if ($term instanceof \WP_Term) {
