@@ -66,7 +66,7 @@ class PostMeta
             $this->setValue('_elementor_version', $plugin_data['Version']);
             include_once __DIR__ . '/html2elementor.php';
             $html2elementor = new HTML2Elementor($data['html']);
-            update_post_meta($this->post_id, '_elementor_data', str_replace('\"', '\\\"', str_replace('\/', '\\\/', seowriting_json_encode_unescaped($html2elementor->get()))));
+            update_post_meta($this->post_id, '_elementor_data', str_replace('\"', '\\\"', str_replace('\/', '\\\/', seowriting_util_json_encode_unescaped($html2elementor->get()))));
         }
 
         if (is_plugin_active(self::PLUGIN_YOAST) || is_plugin_active(self::PLUGIN_YOAST_PRO)) {
@@ -80,7 +80,7 @@ class PostMeta
                     'score' => 0,
                 ];
             }
-            $this->setValue('_yoast_wpseo_focuskeywords', seowriting_json_encode_unescaped($list));
+            $this->setValue('_yoast_wpseo_focuskeywords', seowriting_util_json_encode_unescaped($list));
         }
 
         if (is_plugin_active(self::PLUGIN_ALL_IN_ONE) || is_plugin_active(self::PLUGIN_ALL_IN_ONE_PRO)) {

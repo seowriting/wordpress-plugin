@@ -193,7 +193,7 @@ class SettingsForm
     public function rename_plugin($new_name)
     {
         $file = __DIR__ . '/../seowriting.php';
-        $fs = seowriting_get_filesystem();
+        $fs = seowriting_util_get_filesystem();
         if (!is_readable($file) || !$fs->is_writable($file)) {
             return false;
         }

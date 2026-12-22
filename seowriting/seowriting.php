@@ -20,6 +20,24 @@
 // If this file is called directly, abort.
 defined('WPINC') || exit;
 
+if (class_exists('SEOWriting')) {
+    // Another copy of the plugin is on, in a folder with another name (an archive that was unpacked by hand): WordPress does
+    // not update it, and this copy could not even be activated ("Cannot redeclare ..."). Loaded now only to be activated:
+    // the other copy is switched off without its deactivation hook, so the connection, kept in the options, stays
+    register_activation_hook(__FILE__, function () {
+        $others = [];
+        foreach ((array)get_option('active_plugins', []) as $file) {
+            if (is_string($file) && (basename($file) === 'seowriting.php') && ($file !== plugin_basename(__FILE__))) {
+                $others[] = $file;
+            }
+        }
+        if (count($others) > 0) {
+            deactivate_plugins($others, true);
+        }
+    });
+    return;
+}
+
 include_once __DIR__ . '/utils.php';
 
 if (!class_exists('SEOWriting')) {
@@ -211,7 +229,7 @@ if (!class_exists('SEOWriting')) {
 
             $filename = $options['filename'];
             $tmpDir = sys_get_temp_dir() . '/' . uniqid('seowriting_');
-            $fs = seowriting_get_filesystem();
+            $fs = seowriting_util_get_filesystem();
             $fs->mkdir($tmpDir);
             $newDir = $tmpDir . '/' . $pluginName;
             $zip = new ZipArchive();
@@ -223,10 +241,10 @@ if (!class_exists('SEOWriting')) {
                 $result = new ZipArchive();
                 if ($result->open($resultFile, ZipArchive::CREATE | ZipArchive::OVERWRITE)) {
                     $result->addEmptyDir($pluginName);
-                    seowriting_add_file_to_zip($newDir, $result, $pluginName);
+                    seowriting_util_add_file_to_zip($newDir, $result, $pluginName);
                     $result->close();
                     copy($resultFile, $filename);
-                    seowriting_delete_dir($tmpDir);
+                    seowriting_util_delete_dir($tmpDir);
                 }
             }
         }
@@ -667,10 +685,10 @@ if (!class_exists('SEOWriting')) {
                         if (function_exists('get_plugins')) {
                             foreach (get_plugins() as $pluginFile => $settings) {
                                 $plugins[] = [
-                                    'name' => seowriting_escape(explode('/', $pluginFile)[0]),
-                                    'version' => seowriting_escape($settings['Version']),
+                                    'name' => seowriting_util_escape(explode('/', $pluginFile)[0]),
+                                    'version' => seowriting_util_escape($settings['Version']),
                                     'active' => is_plugin_active($pluginFile),
-                                    'author_uri' => seowriting_escape($settings['AuthorURI'])
+                                    'author_uri' => seowriting_util_escape($settings['AuthorURI'])
                                 ];
                             }
                         }
@@ -680,13 +698,13 @@ if (!class_exists('SEOWriting')) {
                             'stat' => [
                                 'engine' => [
                                     'name' => 'wordpress',
-                                    'version' => seowriting_escape(get_bloginfo('version')),
+                                    'version' => seowriting_util_escape(get_bloginfo('version')),
                                 ],
                                 'php' => [
-                                    'version' => seowriting_escape(PHP_VERSION),
+                                    'version' => seowriting_util_escape(PHP_VERSION),
                                 ],
                                 'web_server' => [
-                                    'name' => seowriting_escape(isset($_SERVER['SERVER_SOFTWARE']) ? $_SERVER['SERVER_SOFTWARE'] : 'Unknown'),
+                                    'name' => seowriting_util_escape(isset($_SERVER['SERVER_SOFTWARE']) ? $_SERVER['SERVER_SOFTWARE'] : 'Unknown'),
                                 ],
                                 'plugins' => $plugins,
                                 'theme' => [
@@ -1448,7 +1466,7 @@ if (!class_exists('SEOWriting')) {
             @set_time_limit($maxExecutionTime);
 
             add_post_meta($post_id, self::SETTINGS_GENERATOR_NAME_KEY, self::SETTINGS_GENERATOR_NAME, true);
-            add_post_meta($post_id, self::SETTINGS_GENERATOR_PAGE_TYPE, isset($data['ct'])  ? seowriting_escape($data['ct']) : 'unk', true);
+            add_post_meta($post_id, self::SETTINGS_GENERATOR_PAGE_TYPE, isset($data['ct'])  ? seowriting_util_escape($data['ct']) : 'unk', true);
 
             return [
                 'result' => 1,
@@ -5030,6 +5048,12 @@ if (!class_exists('SEOWriting')) {
 
         public function deactivate()
         {
+            if (defined('WP_UNINSTALL_PLUGIN') && (basename((string)WP_UNINSTALL_PLUGIN) === self::SEOWRITING_PHP)
+                && (dirname((string)WP_UNINSTALL_PLUGIN) !== basename(__DIR__))
+            ) {
+                // uninstall.php of another copy of the plugin calls this: the connection belongs to this copy now
+                return;
+            }
             delete_option(self::SETTINGS_ACTIVATION_REDIRECT);
             wp_clear_scheduled_hook(self::CRON_REPORT_VERSION);
             if ($this->isConnected()) {
@@ -5049,7 +5073,7 @@ if (!class_exists('SEOWriting')) {
             if (!file_exists($this->log_file)) {
                 @file_put_contents($this->log_file, "<?php die(); ?>\n\n");
             }
-            @file_put_contents($this->log_file, seowriting_json_encode_unescaped($s) . "\n", FILE_APPEND);
+            @file_put_contents($this->log_file, seowriting_util_json_encode_unescaped($s) . "\n", FILE_APPEND);
         }
 
         /**

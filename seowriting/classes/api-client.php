@@ -69,7 +69,7 @@ class APIClient
         ];
 
         if (!empty($body)) {
-            $args['body'] = seowriting_json_encode_unescaped($body);
+            $args['body'] = seowriting_util_json_encode_unescaped($body);
         }
 
         $url = $this->base_url . $endpoint;
