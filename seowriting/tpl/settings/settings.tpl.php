@@ -38,7 +38,7 @@ $this->form_action();
             <td>
                 <div class="mb-1">Rename Plugin Folder for Anonymity:</div>
                 <?php echo $this->render_input_text('seowriting_plugin_name'); ?>
-                <div class="mt-1 seowriting-desc">If necessary, you can rename the plugin folder to prevent SEOs and spiders from identifying it on your website.</div>
+                <div class="mt-1 seowriting-desc">If necessary, you can rename the plugin folder to prevent SEOs and spiders from identifying it on your website. WordPress does not offer updates for a renamed folder: you will have to update the plugin yourself.</div>
             </td>
         </tr>
         </tbody>
