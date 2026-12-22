@@ -106,7 +106,7 @@ if (!class_exists('SEOWriting')) {
                 add_action('admin_init', [$this, 'redirectAfterActivation']);
 
                 register_deactivation_hook(__FILE__, [$this, 'deactivate']);
-                register_activation_hook(__FILE__, [$this, 'activate']);
+                register_activation_hook(__FILE__, [$this, 'onActivation']);
             }
 
             if (wp_doing_ajax()) {
@@ -141,6 +141,19 @@ if (!class_exists('SEOWriting')) {
             }
         }
 
+        /**
+         * WordPress calls the activation hook with one argument, "for the whole network": false for a usual site. Given to
+         * activate() as $redirect it switched the redirect to the settings page off
+         * @param mixed $network_wide
+         * @return void
+         */
+        public function onActivation($network_wide = false)
+        {
+            // several plugins activated at once, a request without a browser: nobody is taken to our page
+            $alone = !isset($_GET['activate-multi']) && !(isset($_POST['checked']) && is_array($_POST['checked']) && (count($_POST['checked']) > 1));
+            $this->activate(!$network_wide && $alone && !wp_doing_ajax() && !$this->isConnected());
+        }
+
         public function activate($redirect = true)
         {
             update_option(self::SETTINGS_PLUGIN_VERSION_KEY, $this->version);
@@ -153,6 +166,11 @@ if (!class_exists('SEOWriting')) {
         public function redirectAfterActivation()
         {
             if (is_network_admin() || !get_option(self::SETTINGS_ACTIVATION_REDIRECT)) {
+                return;
+            }
+            // admin_init runs for admin-ajax.php and admin-post.php too, also without a user: a request of SEO WRITING that comes
+            // there right after the activation got this redirect instead of its answer
+            if (wp_doing_ajax() || !current_user_can('manage_options')) {
                 return;
             }
 
