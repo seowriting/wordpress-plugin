@@ -3388,6 +3388,11 @@ if (!class_exists('SEOWriting')) {
                 }
                 clean_post_cache($id);
                 wp_cache_delete($id, 'post_meta');
+                if ($finished && function_exists('wpsc_delete_post_cache')) {
+                    // WP Super Cache empties a post once a request, at its save, before our COMMIT: a visitor who came in
+                    // between put the old text back into the cache for half an hour
+                    wpsc_delete_post_cache($id);
+                }
             }
         }
 
