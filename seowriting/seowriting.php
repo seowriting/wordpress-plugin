@@ -8,7 +8,7 @@
  * @wordpress-plugin
  * Plugin Name:       SEO WRITING
  * Description:       Create articles for SEO and AI Search, add internal links with semantic search, and auto-publish or schedule posts on WordPress.
- * Version:           1.17.0
+ * Version:           1.17.1
  * Author:            SEO WRITING
  * Author URI:        https://seowriting.ai/?utm_source=wp_plugin
  * License:           GPL-2.0 or later
@@ -45,7 +45,7 @@ if (!class_exists('SEOWriting')) {
     {
         public $plugin_slug;
         public $plugin_path;
-        public $version = '1.17.0';
+        public $version = '1.17.1';
         /**
          * @var \SEOWriting\APIClient|null
          */

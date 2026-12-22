@@ -4,7 +4,7 @@ Tags: seo writing, AI tool, AI writing, generation text
 Tested up to: 7.2
 Requires at least: 4.9
 Requires PHP: 7.1
-Stable tag: 1.17.0
+Stable tag: 1.17.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -118,6 +118,21 @@ This plugin connects to the SEO WRITING service at https://seowriting.ai/api/v1/
 Article generation and semantic indexing for internal linking take place in the SEO WRITING service. Site article content is processed there to find related pages. Please review the service's [Terms of Service](https://seowriting.ai/terms-of-service) and [Privacy Policy](https://seowriting.ai/privacy-policy).
 
 == Changelog ==
+
+= 1.17.1 (2026/12/22) =
+
+Security:
+
+* Only administrators can connect or disconnect the site
+
+Fix:
+
+* The styles of pages made with SEO WRITING stay after an automatic update of the plugin and after an uploaded archive
+* An error of another plugin is no longer hidden behind an empty page
+* The settings page opens after the activation, and Connect says what to do next
+* The plugin from the catalog can replace a copy in a folder with another name and keeps the connection
+* WP Super Cache shows an updated post at once
+* No PHP warning when a page is published without a category
 
 = 1.17.0 (2026/12/19) =
 
