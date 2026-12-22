@@ -47,6 +47,7 @@ if (!class_exists('SEOWriting')) {
         const SETTINGS_PLUGIN_NAME_KEY = 'seowriting_plugin_name';
         const SETTINGS_PLUGIN_VERSION_KEY = 'seowriting_plugin_version';
         const SETTINGS_ACTIVATION_REDIRECT = 'seowriting_activation_redirect';
+        const CRON_REPORT_VERSION = 'seowriting_report_version';
         const REST_VERSION = 1;
         const MB_ENCODING = 'UTF-8';
 
@@ -116,6 +117,7 @@ if (!class_exists('SEOWriting')) {
             add_action('plugins_loaded', [$this, 'onPluginsLoaded']);
 
             add_action('init', [$this, 'onInit']);
+            add_action(self::CRON_REPORT_VERSION, [$this, 'reportVersion']);
         }
 
         public function onPluginsLoaded()
@@ -233,11 +235,42 @@ if (!class_exists('SEOWriting')) {
         public function onInit()
         {
             if (!get_option(self::SETTINGS_INIT)) {
+                $this->afterOtherUpdate();
                 return;
             }
             delete_option(self::SETTINGS_INIT);
             $this->activate(false);
             $this->getAPIClient()->update($this->version);
+        }
+
+        /**
+         * The files were replaced without the button "Update now": an automatic update, "Upload plugin -> Replace current",
+         * WP-CLI, a copy over SFTP. onUpdate() does not hear these, and with the old files style.css (made by activate())
+         * is gone: Super Page articles lost their look. The version kept in the options tells it. SEO WRITING gets the new
+         * version from WP-Cron: this runs at the request of a visitor, who must not wait for our server
+         * @return void
+         */
+        private function afterOtherUpdate()
+        {
+            /** @phpstan-ignore-next-line */
+            if ((string)get_option(self::SETTINGS_PLUGIN_VERSION_KEY) === $this->version) {
+                return;
+            }
+            $this->activate(false);
+            if ($this->isConnected() && !wp_next_scheduled(self::CRON_REPORT_VERSION)) {
+                wp_schedule_single_event(time(), self::CRON_REPORT_VERSION);
+            }
+        }
+
+        /**
+         * WP-Cron, after afterOtherUpdate()
+         * @return void
+         */
+        public function reportVersion()
+        {
+            if ($this->isConnected()) {
+                $this->getAPIClient()->update($this->version);
+            }
         }
 
         /**
@@ -839,10 +872,27 @@ if (!class_exists('SEOWriting')) {
 
         private function addStyles($content)
         {
-            if ((is_single() || is_page()) && get_post_meta((int)get_the_ID(), self::SETTINGS_GENERATOR_NAME_KEY, true) == self::SETTINGS_GENERATOR_NAME && is_readable($this->css_file)) {
-                $content = str_replace('styled-container', 'styled-container-' . md5((string)microtime(true)), '<style>' . $this->readCSS() . '</style>' . $content);
+            if ((is_single() || is_page()) && get_post_meta((int)get_the_ID(), self::SETTINGS_GENERATOR_NAME_KEY, true) == self::SETTINGS_GENERATOR_NAME) {
+                $css = $this->pageCSS();
+                if ($css !== '') {
+                    $content = str_replace('styled-container', 'styled-container-' . md5((string)microtime(true)), '<style>' . $css . '</style>' . $content);
+                }
             }
             return $content;
+        }
+
+        /**
+         * The CSS of our articles: style.css, and when it is not there (the folder of the plugin cannot be written) the copy
+         * in the options, then the CSS that comes with the plugin
+         * @return string
+         */
+        private function pageCSS()
+        {
+            if (is_readable($this->css_file)) {
+                return $this->readCSS();
+            }
+            $css = get_option(self::SETTINGS_CSS_KEY);
+            return (is_string($css) && ($css !== '')) ? $css : $this->readCSS();
         }
 
         public function onContent($content)
@@ -1670,7 +1720,8 @@ if (!class_exists('SEOWriting')) {
 
             delete_option(self::SETTINGS_CSS_KEY);
             if (intval(update_option(self::SETTINGS_CSS_KEY, $css)) === 1) {
-                file_put_contents($this->css_file, $css);
+                // a folder that cannot be written: pageCSS() takes the copy in the options
+                @file_put_contents($this->css_file, $css);
             } else {
                 return "cannot update css option";
             }
@@ -4947,6 +4998,7 @@ if (!class_exists('SEOWriting')) {
         public function deactivate()
         {
             delete_option(self::SETTINGS_ACTIVATION_REDIRECT);
+            wp_clear_scheduled_hook(self::CRON_REPORT_VERSION);
             if ($this->isConnected()) {
                 $this->disconnect();
             }
